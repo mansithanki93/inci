@@ -4,15 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+import re
 
 from fees import fee_usd
 
 from .canonical import record_id
-from .contracts import Action, ActionKind, Binding, BookLevel, Fill, MarketBook
+from .contracts import Action, ActionKind, Binding, BookLevel, Fill, FillOutcome, MarketBook
 
 
 _ZERO = Decimal("0")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+# Paper economics are rounded under this pinned context, independent of callers.
+_ECONOMICS_CONTEXT = Context(prec=28, rounding=ROUND_HALF_EVEN)
 
 
 class PaperBrokerError(ValueError):
@@ -60,7 +64,7 @@ class PaperBroker:
         """Create all actions and simulate each BUY against causal captured books."""
         if type(match_id) is not str or not match_id:
             raise PaperBrokerError("match_id_invalid")
-        if type(transition_digest) is not str or len(transition_digest) != 64:
+        if type(transition_digest) is not str or _SHA256.fullmatch(transition_digest) is None:
             raise PaperBrokerError("transition_digest_invalid")
         if not isinstance(binding, Binding) or binding.match_id != match_id:
             raise PaperBrokerError("binding_invalid")
@@ -135,20 +139,30 @@ class PaperBroker:
         books: tuple[MarketBook, ...],
         target_at: datetime,
     ) -> Fill:
-        selected = self._first_causal_book(ticker, books, target_at)
-        if selected is None:
-            return self._no_fill(action, target_at, None)
+        selected, no_fill_outcome = self._first_causal_book(ticker, books, target_at)
+        if no_fill_outcome is not None:
+            return self._no_fill(action, ticker, target_at, selected, no_fill_outcome)
+        assert selected is not None
 
         cap = action.requested_quantity
         if self._depth_cap is not None:
             cap = min(cap, self._depth_cap)
         depth_walk, quantity, vwap = _walk_asks(selected.asks, cap)
         if quantity == _ZERO:
-            return self._no_fill(action, selected.captured_at, selected.record_id)
-        fee = fee_usd(vwap * Decimal("100"), quantity, side="BUY")
+            return self._no_fill(action, ticker, target_at, selected, FillOutcome.EMPTY_DEPTH)
+        assert vwap is not None
+        with localcontext(_ECONOMICS_CONTEXT):
+            fee = fee_usd(vwap * Decimal("100"), quantity, side="BUY")
+        outcome = FillOutcome.FILLED if quantity == action.requested_quantity else FillOutcome.PARTIAL
         fill_id = record_id("paper_fill", {
             "action_id": action.record_id,
-            "book_id": selected.record_id,
+            "market_ticker": ticker,
+            "source_book_id": selected.record_id,
+            "source_book_raw_digest": selected.raw_digest,
+            "causal_target_at": target_at,
+            "simulated_latency_ms": _milliseconds(self._latency),
+            "staleness_window_ms": _milliseconds(self._max_staleness),
+            "outcome": outcome,
             "filled_at": selected.captured_at,
             "quantity": quantity,
             "vwap": vwap,
@@ -158,6 +172,13 @@ class PaperBroker:
         return Fill(
             record_id=fill_id,
             action_id=action.record_id,
+            market_ticker=ticker,
+            source_book_id=selected.record_id,
+            source_book_raw_digest=selected.raw_digest,
+            causal_target_at=target_at,
+            simulated_latency_ms=_milliseconds(self._latency),
+            staleness_window_ms=_milliseconds(self._max_staleness),
+            outcome=outcome,
             filled_at=selected.captured_at,
             quantity=quantity,
             vwap=vwap,
@@ -170,7 +191,7 @@ class PaperBroker:
         ticker: str,
         books: tuple[MarketBook, ...],
         target_at: datetime,
-    ) -> MarketBook | None:
+    ) -> tuple[MarketBook | None, FillOutcome | None]:
         latest_at = target_at + self._max_staleness
         for book in books:
             if book.market_ticker != ticker:
@@ -178,22 +199,41 @@ class PaperBroker:
             if book.captured_at < target_at:
                 continue
             if book.captured_at > latest_at:
-                return None
-            return book
-        return None
+                return book, FillOutcome.BOOK_OUTSIDE_WINDOW
+            return book, None
+        return None, FillOutcome.NO_LATER_BOOK
 
-    @staticmethod
-    def _no_fill(action: Action, filled_at: datetime, book_id: str | None) -> Fill:
+    def _no_fill(
+        self,
+        action: Action,
+        ticker: str,
+        target_at: datetime,
+        selected: MarketBook | None,
+        outcome: FillOutcome,
+    ) -> Fill:
         fill_id = record_id("paper_fill", {
             "action_id": action.record_id,
-            "book_id": book_id,
-            "filled_at": filled_at,
+            "market_ticker": ticker,
+            "source_book_id": None if selected is None else selected.record_id,
+            "source_book_raw_digest": None if selected is None else selected.raw_digest,
+            "causal_target_at": target_at,
+            "simulated_latency_ms": _milliseconds(self._latency),
+            "staleness_window_ms": _milliseconds(self._max_staleness),
+            "outcome": outcome,
+            "filled_at": target_at,
             "quantity": _ZERO,
         })
         return Fill(
             record_id=fill_id,
             action_id=action.record_id,
-            filled_at=filled_at,
+            market_ticker=ticker,
+            source_book_id=None if selected is None else selected.record_id,
+            source_book_raw_digest=None if selected is None else selected.raw_digest,
+            causal_target_at=target_at,
+            simulated_latency_ms=_milliseconds(self._latency),
+            staleness_window_ms=_milliseconds(self._max_staleness),
+            outcome=outcome,
+            filled_at=target_at,
             quantity=_ZERO,
             vwap=None,
             fee=_ZERO,
@@ -202,26 +242,36 @@ class PaperBroker:
 
 
 def _duration(value: object, name: str, *, allow_zero: bool) -> timedelta:
-    if not isinstance(value, timedelta) or value < timedelta(0) or (not allow_zero and value == timedelta(0)):
+    if (
+        not isinstance(value, timedelta)
+        or value < timedelta(0)
+        or (not allow_zero and value == timedelta(0))
+        or value.microseconds % 1_000 != 0
+    ):
         raise PaperBrokerError(f"{name}_invalid")
     return value
 
 
+def _milliseconds(value: timedelta) -> int:
+    return ((value.days * 86_400 + value.seconds) * 1_000) + (value.microseconds // 1_000)
+
+
 def _walk_asks(asks: tuple[BookLevel, ...], limit: Decimal) -> tuple[tuple[BookLevel, ...], Decimal, Decimal | None]:
     """Consume visible asks in price order, returning exact consumed levels and VWAP."""
-    remaining = limit
-    notional = _ZERO
-    depth_walk: list[BookLevel] = []
-    for level in asks:
-        if remaining == _ZERO:
-            break
-        taken = min(remaining, level.quantity)
-        if taken == _ZERO:
-            continue
-        depth_walk.append(BookLevel(price=level.price, quantity=taken))
-        notional += level.price * taken
-        remaining -= taken
-    quantity = limit - remaining
-    if quantity == _ZERO:
-        return (), _ZERO, None
-    return tuple(depth_walk), quantity, notional / quantity
+    with localcontext(_ECONOMICS_CONTEXT):
+        remaining = limit
+        notional = _ZERO
+        depth_walk: list[BookLevel] = []
+        for level in asks:
+            if remaining == _ZERO:
+                break
+            taken = min(remaining, level.quantity)
+            if taken == _ZERO:
+                continue
+            depth_walk.append(BookLevel(price=level.price, quantity=taken))
+            notional += level.price * taken
+            remaining -= taken
+        quantity = limit - remaining
+        if quantity == _ZERO:
+            return (), _ZERO, None
+        return tuple(depth_walk), quantity, +(notional / quantity)

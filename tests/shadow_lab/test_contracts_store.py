@@ -12,6 +12,8 @@ from inci_shadow_lab.contracts import (
     Action,
     ActionKind,
     BookLevel,
+    Fill,
+    FillOutcome,
     MarketBook,
     PlayerSide,
     ProviderObservation,
@@ -86,6 +88,26 @@ class ContractTests(unittest.TestCase):
             Action(
                 record_id="action-1", opportunity_id="opp-1", action=ActionKind.BUY_A,
                 decided_at=AT, requested_quantity=Decimal("Infinity"),
+            )
+
+    def test_no_fill_outcome_cannot_carry_a_fee(self) -> None:
+        """A charged no-fill would create paper P&L without an execution."""
+        with self.assertRaises(ValueError):
+            Fill(
+                record_id="fill-1",
+                action_id="action-1",
+                market_ticker="TICKER",
+                source_book_id=None,
+                source_book_raw_digest=None,
+                causal_target_at=AT,
+                simulated_latency_ms=5_000,
+                staleness_window_ms=10_000,
+                outcome=FillOutcome.NO_LATER_BOOK,
+                filled_at=AT,
+                quantity=Decimal("0"),
+                vwap=None,
+                fee=Decimal("0.01"),
+                depth_walk=(),
             )
 
 

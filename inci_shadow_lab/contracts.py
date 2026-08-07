@@ -39,6 +39,16 @@ class ActionKind(str, Enum):
     WAIT = "wait"
 
 
+class FillOutcome(str, Enum):
+    """Explicit delayed-IOC result for one paper BUY action."""
+
+    FILLED = "filled"
+    PARTIAL = "partial"
+    NO_LATER_BOOK = "no_later_book"
+    BOOK_OUTSIDE_WINDOW = "book_outside_window"
+    EMPTY_DEPTH = "empty_depth"
+
+
 class LabelStatus(str, Enum):
     AVAILABLE = "available"
     NO_FILL = "no_fill"
@@ -243,6 +253,13 @@ class Action:
 class Fill:
     record_id: str
     action_id: str
+    market_ticker: str
+    source_book_id: str | None
+    source_book_raw_digest: str | None
+    causal_target_at: datetime
+    simulated_latency_ms: int
+    staleness_window_ms: int
+    outcome: FillOutcome
     filled_at: datetime
     quantity: Decimal
     vwap: Decimal | None
@@ -252,6 +269,18 @@ class Fill:
     def __post_init__(self) -> None:
         _require_text(self.record_id, "record_id")
         _require_text(self.action_id, "action_id")
+        _require_text(self.market_ticker, "market_ticker")
+        if self.source_book_id is None:
+            if self.source_book_raw_digest is not None:
+                raise ContractError("source_book_invalid")
+        else:
+            _require_text(self.source_book_id, "source_book_id")
+            _require_digest(self.source_book_raw_digest, "source_book_raw_digest")
+        object.__setattr__(self, "causal_target_at", _require_utc(self.causal_target_at, "causal_target_at"))
+        _require_int(self.simulated_latency_ms, "simulated_latency_ms")
+        _require_int(self.staleness_window_ms, "staleness_window_ms")
+        if not isinstance(self.outcome, FillOutcome):
+            raise ContractError("fill_outcome_invalid")
         object.__setattr__(self, "filled_at", _require_utc(self.filled_at, "filled_at"))
         _require_decimal(self.quantity, "quantity", minimum=Decimal("0"))
         _require_decimal(self.fee, "fee", minimum=Decimal("0"))
@@ -260,10 +289,24 @@ class Fill:
             raise ContractError("depth_walk_invalid")
         if self.quantity == 0 and (self.vwap is not None or levels):
             raise ContractError("no_fill_details_invalid")
+        if self.quantity == 0 and self.fee != 0:
+            raise ContractError("no_fill_fee_invalid")
         if self.quantity > 0:
             if self.vwap is None:
                 raise ContractError("fill_vwap_missing")
             _require_decimal(self.vwap, "vwap", minimum=Decimal("0"), maximum=Decimal("1"), inclusive_minimum=False)
+        if self.outcome is FillOutcome.NO_LATER_BOOK:
+            if self.source_book_id is not None or self.quantity != 0:
+                raise ContractError("fill_outcome_mismatch")
+        elif self.outcome in {FillOutcome.BOOK_OUTSIDE_WINDOW, FillOutcome.EMPTY_DEPTH}:
+            if self.source_book_id is None or self.quantity != 0:
+                raise ContractError("fill_outcome_mismatch")
+        elif self.outcome is FillOutcome.FILLED:
+            if self.source_book_id is None or self.quantity == 0:
+                raise ContractError("fill_outcome_mismatch")
+        elif self.outcome is FillOutcome.PARTIAL:
+            if self.source_book_id is None or self.quantity == 0:
+                raise ContractError("fill_outcome_mismatch")
 
 
 @dataclass(frozen=True, slots=True)
