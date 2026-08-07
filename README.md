@@ -18,6 +18,14 @@ The bot does not submit orders; demo/live remain disabled in `bot.py`, and
 real-order mutation is independently locked off inside `Executor`. No flag,
 configuration field, or environment variable unlocks it.
 
+## Adaptive tennis shadow lab
+
+The isolated `inci_shadow_lab` package collects ATP/WTA best-of-three score and
+public book evidence, simulates BUY_A/BUY_B/WAIT, and learns only between
+completed matches. It is paper-only and bootstrap output is explicitly
+`NO_EDGE_CLAIM`. Setup, binding, quota, replay, training, and limitations are in
+[docs/adaptive-shadow-lab.md](docs/adaptive-shadow-lab.md).
+
 ## Setup and commands
 
 ```bash
