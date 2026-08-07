@@ -168,9 +168,10 @@ def _require_text(value: object, error: str) -> str:
     return value
 
 
-def _fixed_decimal(value: object, *, maximum_places: int) -> Decimal:
+def _fixed_decimal(value: object, *, maximum_places: int, exact_places: bool = False) -> Decimal:
     """Parse a current V2 fixed-point string without coercing its schema."""
-    if type(value) is not str or re.fullmatch(r"\d+(?:\.\d+)?", value) is None:
+    pattern = rf"\d+\.\d{{{maximum_places}}}" if exact_places else r"\d+(?:\.\d+)?"
+    if type(value) is not str or re.fullmatch(pattern, value) is None:
         raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
     try:
         parsed = Decimal(value)
@@ -185,7 +186,7 @@ def _fixed_level(raw: object) -> BookLevel:
     if type(raw) not in {list, tuple} or len(raw) != 2:
         raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
     price = _fixed_decimal(raw[0], maximum_places=4)
-    quantity = _fixed_decimal(raw[1], maximum_places=2)
+    quantity = _fixed_decimal(raw[1], maximum_places=2, exact_places=True)
     if not Decimal("0") < price < _ONE or quantity <= 0:
         raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
     try:

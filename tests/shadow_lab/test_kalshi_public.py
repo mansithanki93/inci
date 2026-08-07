@@ -166,6 +166,8 @@ class KalshiPublicTransportTests(unittest.TestCase):
             ("fixed price integer", {"orderbook_fp": {"yes_dollars": [[41, "1.00"]], "no_dollars": []}}),
             ("fixed price precision", {"orderbook_fp": {"yes_dollars": [["0.12345", "1.00"]], "no_dollars": []}}),
             ("fixed quantity integer", {"orderbook_fp": {"yes_dollars": [["0.41", 1]], "no_dollars": []}}),
+            ("fixed quantity no fractional digits", {"orderbook_fp": {"yes_dollars": [["0.41", "1"]], "no_dollars": []}}),
+            ("fixed quantity one fractional digit", {"orderbook_fp": {"yes_dollars": [["0.41", "1.2"]], "no_dollars": []}}),
             ("fixed quantity precision", {"orderbook_fp": {"yes_dollars": [["0.41", "1.234"]], "no_dollars": []}}),
             ("legacy price string", {"orderbook": {"yes": [["41", 1]], "no": []}}),
             ("legacy quantity string", {"orderbook": {"yes": [[41, "1"]], "no": []}}),
@@ -201,16 +203,16 @@ class KalshiPublicTransportTests(unittest.TestCase):
         """Silently repairing malformed provider depth could create a fictitious executable paper fill."""
         cases = (
             ("duplicate", {
-                "orderbook_fp": {"yes_dollars": [["0.41", "1"], ["0.41", "2"]], "no_dollars": []},
+                "orderbook_fp": {"yes_dollars": [["0.41", "1.00"], ["0.41", "2.00"]], "no_dollars": []},
             }, "kalshi_public_orderbook_duplicate_level"),
             ("malformed", {
-                "orderbook_fp": {"yes_dollars": [["NaN", "1"]], "no_dollars": []},
+                "orderbook_fp": {"yes_dollars": [["NaN", "1.00"]], "no_dollars": []},
             }, "kalshi_public_orderbook_level_invalid"),
             ("out of range", {
-                "orderbook_fp": {"yes_dollars": [["1.01", "1"]], "no_dollars": []},
+                "orderbook_fp": {"yes_dollars": [["1.01", "1.00"]], "no_dollars": []},
             }, "kalshi_public_orderbook_level_invalid"),
             ("crossed", {
-                "orderbook_fp": {"yes_dollars": [["0.70", "1"]], "no_dollars": [["0.40", "1"]]},
+                "orderbook_fp": {"yes_dollars": [["0.70", "1.00"]], "no_dollars": [["0.40", "1.00"]]},
             }, "kalshi_public_orderbook_crossed"),
         )
         for name, payload, expected in cases:
