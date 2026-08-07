@@ -15,6 +15,7 @@ from inci_shadow_lab.contracts import (
     Fill,
     FillOutcome,
     MarketBook,
+    MatchManifest,
     PlayerSide,
     ProviderObservation,
     Score,
@@ -46,6 +47,26 @@ def observation(record_id_value: str = "obs-1") -> ProviderObservation:
 
 
 class ContractTests(unittest.TestCase):
+    def test_match_manifest_pins_strict_frozen_prematch_probability(self) -> None:
+        values = dict(record_id="manifest-1", match_id="match-1", started_at=AT, binding_digest="a" * 64, artifact_digests=(("adaptive", "b" * 64), ("prematch", "c" * 64), ("trade_value", "d" * 64)))
+        with self.assertRaises(TypeError):
+            MatchManifest(**values)  # type: ignore[call-arg]
+        for probability in (Decimal("0"), Decimal("1"), Decimal("NaN")):
+            with self.subTest(probability=probability), self.assertRaises(ValueError):
+                MatchManifest(**values, prematch_probability=probability)
+
+    def test_match_manifest_requires_sorted_complete_unique_artifact_pins(self) -> None:
+        base = dict(record_id="manifest-1", match_id="match-1", started_at=AT, binding_digest="a" * 64, prematch_probability=Decimal("0.5"))
+        invalid = (
+            (("prematch", "c" * 64), ("adaptive", "b" * 64), ("trade_value", "d" * 64)),
+            (("adaptive", "b" * 64), ("prematch", "c" * 64)),
+            (("adaptive", "b" * 64), ("adaptive", "c" * 64), ("trade_value", "d" * 64)),
+            (("adaptive", "b" * 64), ("prematch", "c" * 64), ("trade_value", "d" * 64), ("other", "e" * 64)),
+        )
+        for pins in invalid:
+            with self.subTest(pins=pins), self.assertRaises(ValueError):
+                MatchManifest(**base, artifact_digests=pins)
+
     def test_records_are_frozen_and_reject_unknown_fields(self) -> None:
         """Removing frozen/strict construction would permit invalid record mutation."""
         value = observation()

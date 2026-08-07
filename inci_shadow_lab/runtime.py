@@ -1,0 +1,336 @@
+"""Injected, paper-only orchestration over durable shadow-lab evidence."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+from .adaptive import AdaptiveArtifact, AdaptiveSession
+from .canonical import digest, record_id, to_primitive
+from .contracts import Binding, MatchManifest, PlayerSide, ProviderObservation, Score, Terminal, Transition, TransitionKind
+from .kalshi_public import KalshiMarket
+from .labels import HorizonLabeler, SettlementLabeler
+from .live_tennis import LiveTennisMatch, LiveTennisScore
+from .paper_broker import PaperBroker, PaperOpportunity
+from .prematch import PrematchArtifact
+from .store import JsonlStore
+from .tennis_transition import classify_transition
+from .training import TradeValueArtifact
+
+
+POLL_INTERVAL_SECONDS = 30
+_UTC = timezone.utc
+
+
+class RuntimeError(ValueError):
+    """Raised when orchestration cannot preserve paper-evidence invariants."""
+
+
+def _now() -> datetime:
+    return datetime.now(_UTC)
+
+
+def _utc(value: object, name: str) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise RuntimeError(f"{name}_must_be_utc")
+    return value.astimezone(_UTC)
+
+
+def validate_binding(binding: Binding, match: LiveTennisMatch) -> None:
+    """Fail closed unless a reviewed binding proves the exact live identity."""
+    if type(binding) is not Binding or type(match) is not LiveTennisMatch:
+        raise RuntimeError("binding_or_match_invalid")
+    if (
+        binding.match_id != match.match_id
+        or binding.player_a_id != match.player_a_id
+        or binding.player_b_id != match.player_b_id
+        or match.player_a_id == match.player_b_id
+        or match.best_of != 3
+        or match.tour not in {"atp", "wta"}
+        or match.status not in {"live", "completed"}
+    ):
+        raise RuntimeError("binding_identity_invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionResult:
+    observation: ProviderObservation
+    transition: Transition | None
+    opportunity: PaperOpportunity | None
+
+
+class ShadowRuntime:
+    """Coordinates captured inputs; it has no network or real-order capability."""
+
+    __slots__ = (
+        "_adaptive_artifact", "_binding", "_broker", "_clock", "_horizon_labeler",
+        "_last", "_last_opportunity", "_manifest", "_opportunities", "_prematch_artifact", "_prematch_probability",
+        "_sessions", "_settlement_labeler", "_sleep", "store",
+        "_trade_value_artifact",
+    )
+
+    def __init__(
+        self,
+        *,
+        store: JsonlStore,
+        binding: Binding,
+        prematch_artifact: PrematchArtifact,
+        adaptive_artifact: AdaptiveArtifact,
+        trade_value_artifact: TradeValueArtifact,
+        broker: PaperBroker,
+        horizon_labeler: HorizonLabeler,
+        settlement_labeler: SettlementLabeler,
+        sleep: Callable[[float], None],
+        clock: Callable[[], datetime] = _now,
+    ) -> None:
+        if not isinstance(store, JsonlStore) or type(broker) is not PaperBroker or type(horizon_labeler) is not HorizonLabeler or type(settlement_labeler) is not SettlementLabeler or not callable(sleep) or not callable(clock):
+            raise RuntimeError("runtime_dependency_invalid")
+        if type(prematch_artifact) is not PrematchArtifact or type(adaptive_artifact) is not AdaptiveArtifact or type(trade_value_artifact) is not TradeValueArtifact:
+            raise RuntimeError("runtime_artifact_invalid")
+        validate_binding(binding, LiveTennisMatch(binding.match_id, "atp", binding.player_a_id, "A", binding.player_b_id, "B", 3, "live"))
+        self.store = store
+        self._binding = binding
+        self._prematch_artifact = prematch_artifact
+        self._adaptive_artifact = adaptive_artifact
+        self._trade_value_artifact = trade_value_artifact
+        self._broker = broker
+        self._horizon_labeler = horizon_labeler
+        self._settlement_labeler = settlement_labeler
+        self._sleep = sleep
+        self._clock = clock
+        self._last: dict[str, tuple[LiveTennisScore, ProviderObservation]] = {}
+        self._sessions: dict[str, AdaptiveSession] = {}
+        self._manifest: MatchManifest | None = None
+        self._prematch_probability: Decimal | None = None
+        self._last_opportunity: PaperOpportunity | None = None
+        self._opportunities: dict[str, PaperOpportunity] = {}
+
+    def require_artifacts(self, prematch: PrematchArtifact, adaptive: AdaptiveArtifact, trade_value: TradeValueArtifact) -> None:
+        """An active manifest is immutable even if callers present new objects."""
+        if type(prematch) is not PrematchArtifact or type(adaptive) is not AdaptiveArtifact or type(trade_value) is not TradeValueArtifact:
+            raise RuntimeError("artifact_invalid")
+        if self._manifest is not None and (prematch.artifact_digest != self._prematch_artifact.artifact_digest or adaptive.artifact_digest != self._adaptive_artifact.artifact_digest or trade_value.artifact_digest != self._trade_value_artifact.artifact_digest):
+            raise RuntimeError("active_match_artifact_change")
+
+    def start(self, match: LiveTennisMatch, *, prematch_probability: Decimal) -> MatchManifest:
+        validate_binding(self._binding, match)
+        if type(prematch_probability) is not Decimal or not prematch_probability.is_finite() or not Decimal("0") < prematch_probability < Decimal("1"):
+            raise RuntimeError("prematch_probability_invalid")
+        if self._manifest is None:
+            restored = self._restore(match, prematch_probability)
+            if restored is not None:
+                return restored
+        started_at = _utc(self._clock(), "clock")
+        if self._prematch_artifact.cutoff >= started_at or self._adaptive_artifact.cutoff >= started_at or self._trade_value_artifact.cutoff >= started_at:
+            raise RuntimeError("artifact_cutoff_not_before_start")
+        pins = (("adaptive", self._adaptive_artifact.artifact_digest), ("prematch", self._prematch_artifact.artifact_digest), ("trade_value", self._trade_value_artifact.artifact_digest))
+        payload = {"match_id": match.match_id, "started_at": started_at, "binding_digest": self._binding.reviewed_digest, "prematch_probability": prematch_probability, "artifact_digests": pins}
+        manifest = MatchManifest(record_id=record_id("match_manifest", payload), match_id=match.match_id, started_at=started_at, binding_digest=self._binding.reviewed_digest, prematch_probability=prematch_probability, artifact_digests=pins)
+        if self._manifest is not None:
+            if self._manifest.match_id != match.match_id or self._manifest.artifact_digests != manifest.artifact_digests or self._manifest.binding_digest != manifest.binding_digest:
+                raise RuntimeError("active_match_manifest_change")
+            return self._manifest
+        self._persist_artifacts()
+        self.store.append("derived_match_manifests", manifest)
+        self._manifest = manifest
+        self._prematch_probability = prematch_probability
+        return manifest
+
+    def collect_once(self, snapshot: LiveTennisScore, *, raw_payload: object, books: tuple[Any, ...]) -> CollectionResult:
+        if self._manifest is None or self._prematch_probability is None:
+            raise RuntimeError("match_not_started")
+        if type(snapshot) is not LiveTennisScore:
+            raise RuntimeError("snapshot_invalid")
+        validate_binding(self._binding, snapshot.match)
+        if snapshot.received_at < self._manifest.started_at:
+            raise RuntimeError("snapshot_before_manifest")
+        observation = self._persist_raw_snapshot(snapshot, raw_payload)
+        self._persist_raw_books(books)
+        prior = self._last.get(snapshot.match.match_id)
+        self._last[snapshot.match.match_id] = (snapshot, observation)
+        if prior is None:
+            self._sessions[snapshot.match.match_id] = AdaptiveSession(self._adaptive_artifact, prematch_probability=self._prematch_probability, started_at=snapshot.received_at)
+            return CollectionResult(observation, None, None)
+        previous, previous_observation = prior
+        classification = classify_transition(previous, snapshot)
+        transition = self._transition(previous_observation, observation, snapshot.received_at, classification.kind)
+        self.store.append("derived_transitions", transition)
+        if not classification.actionable:
+            return CollectionResult(observation, transition, None)
+        session = self._sessions[snapshot.match.match_id]
+        prediction = session.predict(previous, snapshot)
+        self.store.append("derived_adaptive_predictions", {"record_id": prediction.prediction_id, "prediction": prediction})
+        opportunity = self._broker.simulate(
+            match_id=snapshot.match.match_id, transition_digest=digest("derived_transition", transition),
+            decided_at=snapshot.received_at, binding=self._binding, requested_quantity=Decimal("1"), books=books,
+        )
+        for action in opportunity.actions:
+            self.store.append("derived_actions", action)
+        for fill in opportunity.fills:
+            self.store.append("derived_fills", fill)
+        self._last_opportunity = opportunity
+        self._opportunities[opportunity.opportunity_id] = opportunity
+        return CollectionResult(observation, transition, opportunity)
+
+    def run_polls(
+        self, *, count: int, fetch_snapshot: Callable[[], LiveTennisScore], raw_payload: Callable[[LiveTennisScore], object], books_for: Callable[[LiveTennisScore], tuple[Any, ...]], sleep: Callable[[float], None] | None = None,
+    ) -> tuple[CollectionResult, ...]:
+        if type(count) is not int or count < 1 or not callable(fetch_snapshot) or not callable(raw_payload) or not callable(books_for):
+            raise RuntimeError("poll_inputs_invalid")
+        waiter = self._sleep if sleep is None else sleep
+        if not callable(waiter):
+            raise RuntimeError("sleep_invalid")
+        outcomes: list[CollectionResult] = []
+        for index in range(count):
+            item = fetch_snapshot()
+            outcomes.append(self.collect_once(item, raw_payload=raw_payload(item), books=books_for(item)))
+            if index + 1 < count:
+                waiter(POLL_INTERVAL_SECONDS)
+        return tuple(outcomes)
+
+    def run_transport_polls(
+        self, *, count: int, transport: object, normalize: Callable[[object], LiveTennisScore], books_for: Callable[[LiveTennisScore], tuple[Any, ...]], monotonic: Callable[[], float], sleep: Callable[[float], None] | None = None,
+    ) -> tuple[CollectionResult, ...]:
+        """Poll the narrow injected transport on exact monotonic 30-second deadlines."""
+        get_score = getattr(transport, "get_score", None)
+        if type(count) is not int or count < 1 or not callable(get_score) or not callable(normalize) or not callable(books_for) or not callable(monotonic):
+            raise RuntimeError("transport_poll_inputs_invalid")
+        waiter = self._sleep if sleep is None else sleep
+        if not callable(waiter):
+            raise RuntimeError("sleep_invalid")
+        deadline = monotonic()
+        results: list[CollectionResult] = []
+        for index in range(count):
+            now = monotonic()
+            if now < deadline:
+                waiter(deadline - now)
+            payload = get_score(self._binding.match_id)
+            item = normalize(payload)
+            results.append(self.collect_once(item, raw_payload=payload, books=books_for(item)))
+            deadline += POLL_INTERVAL_SECONDS
+            if index + 1 < count:
+                completed = monotonic()
+                while deadline <= completed:
+                    deadline += POLL_INTERVAL_SECONDS
+        return tuple(results)
+
+    def label_horizons(self, *, books: tuple[Any, ...], markets: tuple[KalshiMarket, ...] = ()) -> tuple[Any, ...]:
+        if not self._opportunities:
+            raise RuntimeError("opportunity_missing")
+        self._persist_raw_books(books)
+        self._persist_raw_markets(markets)
+        labels = tuple(label for opportunity in self._opportunities.values() for label in self._horizon_labeler.label(actions=opportunity.actions, fills=opportunity.fills, books=books, markets=markets))
+        for label in labels:
+            self.store.append("derived_horizon_labels", label)
+        return labels
+
+    def reconcile_settlement(self, *, markets: tuple[KalshiMarket, ...], terminal: Terminal | None = None) -> tuple[Any, ...]:
+        if not self._opportunities:
+            raise RuntimeError("opportunity_missing")
+        self._persist_raw_markets(markets)
+        if terminal is not None:
+            if type(terminal) is not Terminal or terminal.match_id != self._binding.match_id:
+                raise RuntimeError("terminal_invalid")
+            self.store.append("derived_terminals", terminal)
+        labels = tuple(label for opportunity in self._opportunities.values() for label in self._settlement_labeler.reconcile(actions=opportunity.actions, fills=opportunity.fills, markets=markets))
+        for label in labels:
+            self.store.append("derived_settlement_labels", label)
+        if terminal is not None:
+            self._manifest = None
+        return labels
+
+    def _persist_raw_snapshot(self, snapshot: LiveTennisScore, raw_payload: object) -> ProviderObservation:
+        if snapshot.provider_at is None:
+            raise RuntimeError("provider_time_required")
+        raw_digest = digest("live_tennis_raw_payload", raw_payload)
+        identity = to_primitive({"match_id": snapshot.match.match_id, "observed_at": snapshot.provider_at, "received_at": snapshot.received_at, "score": snapshot.score, "raw_digest": raw_digest})
+        assert isinstance(identity, dict)
+        observation = ProviderObservation(record_id=record_id("provider_observation", identity), match_id=snapshot.match.match_id, observed_at=snapshot.provider_at, received_at=snapshot.received_at, score=snapshot.score, raw_digest=raw_digest)
+        # This append is deliberately before all transition/action/fill writes.
+        self.store.append("raw_score_observations", {"record_id": observation.record_id, "match": snapshot.match, "observation": observation, "raw_payload": raw_payload})
+        return observation
+
+    def _persist_raw_books(self, books: tuple[Any, ...]) -> None:
+        if type(books) is not tuple:
+            raise RuntimeError("books_must_be_tuple")
+        for book in books:
+            self.store.append("raw_market_books", book)
+
+    def _persist_raw_markets(self, markets: tuple[KalshiMarket, ...]) -> None:
+        if type(markets) is not tuple:
+            raise RuntimeError("markets_must_be_tuple")
+        for market in markets:
+            self.store.append("raw_kalshi_markets", market)
+
+    def _persist_artifacts(self) -> None:
+        for kind, artifact, artifact_digest in (
+            ("adaptive", self._adaptive_artifact, self._adaptive_artifact.artifact_digest),
+            ("prematch", self._prematch_artifact, self._prematch_artifact.artifact_digest),
+            ("trade_value", self._trade_value_artifact, self._trade_value_artifact.artifact_digest),
+        ):
+            self.store.append("derived_artifacts", {"record_id": record_id("artifact_evidence", {"kind": kind, "artifact_digest": artifact_digest}), "kind": kind, "artifact_digest": artifact_digest, "artifact": artifact})
+
+    def _restore(self, match: LiveTennisMatch, prematch_probability: Decimal) -> MatchManifest | None:
+        """Restore a pinned active chain before accepting another snapshot."""
+        manifests = tuple(item for item in self.store.records("derived_match_manifests") if item["match_id"] == match.match_id)
+        if not manifests:
+            return None
+        if len(manifests) != 1:
+            raise RuntimeError("manifest_history_invalid")
+        item = manifests[0]
+        pins = tuple((pair[0], pair[1]) for pair in item["artifact_digests"])
+        expected = (("adaptive", self._adaptive_artifact.artifact_digest), ("prematch", self._prematch_artifact.artifact_digest), ("trade_value", self._trade_value_artifact.artifact_digest))
+        if item["binding_digest"] != self._binding.reviewed_digest or pins != expected:
+            raise RuntimeError("active_match_manifest_change")
+        if item["prematch_probability"] != str(prematch_probability):
+            raise RuntimeError("active_match_prematch_change")
+        manifest = MatchManifest(
+            record_id=item["record_id"], match_id=item["match_id"],
+            started_at=self._parse_utc(item["started_at"]), binding_digest=item["binding_digest"], prematch_probability=Decimal(item["prematch_probability"]), artifact_digests=pins,
+        )
+        self._manifest = manifest
+        self._prematch_probability = prematch_probability
+        snapshots = tuple(self._read_snapshot(row) for row in self.store.records("raw_score_observations") if row["observation"]["match_id"] == match.match_id)
+        if snapshots:
+            session = AdaptiveSession(self._adaptive_artifact, prematch_probability=prematch_probability, started_at=snapshots[0][0].received_at)
+            for (previous, _), (current, _) in zip(snapshots, snapshots[1:], strict=False):
+                if classify_transition(previous, current).actionable:
+                    session.predict(previous, current)
+            self._sessions[match.match_id] = session
+            self._last[match.match_id] = snapshots[-1]
+        return manifest
+
+    @staticmethod
+    def _parse_utc(value: object) -> datetime:
+        if type(value) is not str:
+            raise RuntimeError("stored_timestamp_invalid")
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            raise RuntimeError("stored_timestamp_invalid") from None
+        return _utc(parsed, "stored_timestamp")
+
+    def _read_snapshot(self, row: dict[str, Any]) -> tuple[LiveTennisScore, ProviderObservation]:
+        try:
+            stored_match, stored_observation = row["match"], row["observation"]
+            match = LiveTennisMatch(
+                stored_match["match_id"], stored_match["tour"], stored_match["player_a_id"], stored_match["player_a_name"],
+                stored_match["player_b_id"], stored_match["player_b_name"], stored_match["best_of"], stored_match["status"],
+            )
+            score_row = stored_observation["score"]
+            score = Score(score_row["sets_a"], score_row["sets_b"], score_row["games_a"], score_row["games_b"], score_row["points_a"], score_row["points_b"], PlayerSide(score_row["server"]))
+            observation = ProviderObservation(
+                stored_observation["record_id"], stored_observation["match_id"], self._parse_utc(stored_observation["observed_at"]),
+                self._parse_utc(stored_observation["received_at"]), score, stored_observation["raw_digest"],
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("stored_observation_invalid") from error
+        return LiveTennisScore(match, score, observation.observed_at, observation.received_at), observation
+
+    @staticmethod
+    def _transition(previous: ProviderObservation, current: ProviderObservation, occurred_at: datetime, kind: TransitionKind) -> Transition:
+        payload = {"match_id": current.match_id, "previous_observation_digest": previous.raw_digest, "current_observation_digest": current.raw_digest, "occurred_at": occurred_at, "kind": kind}
+        return Transition(record_id=record_id("score_transition", payload), match_id=current.match_id, previous_observation_digest=previous.raw_digest, current_observation_digest=current.raw_digest, occurred_at=occurred_at, kind=kind)

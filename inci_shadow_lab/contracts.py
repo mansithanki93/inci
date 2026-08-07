@@ -502,6 +502,7 @@ class MatchManifest:
     match_id: str
     started_at: datetime
     binding_digest: str
+    prematch_probability: Decimal
     artifact_digests: tuple[tuple[str, str], ...]
 
     def __post_init__(self) -> None:
@@ -509,12 +510,17 @@ class MatchManifest:
         _require_text(self.match_id, "match_id")
         object.__setattr__(self, "started_at", _require_utc(self.started_at, "started_at"))
         _require_digest(self.binding_digest, "binding_digest")
+        _require_decimal(self.prematch_probability, "prematch_probability", minimum=Decimal("0"), maximum=Decimal("1"), inclusive_minimum=False)
+        if self.prematch_probability == Decimal("1"):
+            raise ContractError("prematch_probability_invalid")
         pairs = _require_tuple(self.artifact_digests, "artifact_digests")
         for pair in pairs:
             if type(pair) is not tuple or len(pair) != 2:
                 raise ContractError("artifact_digests_invalid")
             _require_text(pair[0], "artifact_name")
             _require_digest(pair[1], "artifact_digest")
+        if pairs != tuple(sorted(pairs)) or tuple(pair[0] for pair in pairs) != ("adaptive", "prematch", "trade_value"):
+            raise ContractError("artifact_digests_invalid")
 
 
 @dataclass(frozen=True, slots=True)
