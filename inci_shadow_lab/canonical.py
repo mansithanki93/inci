@@ -8,7 +8,7 @@ from decimal import Decimal
 from enum import Enum
 from hashlib import sha256
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 
 
 class CanonicalError(ValueError):
@@ -20,8 +20,20 @@ def _decimal_text(value: Decimal) -> str:
         raise CanonicalError("decimal_not_finite")
     if value == 0:
         return "0"
-    text = format(value.normalize(), "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
+    decimal_tuple = value.as_tuple()
+    coefficient = "".join(str(digit) for digit in decimal_tuple.digits)
+    exponent = decimal_tuple.exponent
+    if exponent >= 0:
+        text = coefficient + ("0" * exponent)
+    else:
+        point = len(coefficient) + exponent
+        if point <= 0:
+            text = "0." + ("0" * -point) + coefficient
+        else:
+            text = coefficient[:point] + "." + coefficient[point:]
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return ("-" if decimal_tuple.sign else "") + text
 
 
 def to_primitive(value: object) -> object:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,6 +100,23 @@ class CanonicalTests(unittest.TestCase):
         self.assertNotEqual(digest("observation", payload), digest("book", payload))
         self.assertEqual(record_id("observation", payload), record_id("observation", payload))
 
+    def test_decimal_encoding_is_exact_and_independent_of_ambient_context(self) -> None:
+        """Context-rounded decimal serialization could collapse distinct records."""
+        left = Decimal("123456789012345678901234567890123456789")
+        right = Decimal("123456789012345678901234567890123456788")
+        with localcontext() as context:
+            context.prec = 5
+            left_json = canonical_json({"value": left})
+            left_digest = digest("number", {"value": left})
+            right_json = canonical_json({"value": right})
+            right_digest = digest("number", {"value": right})
+        with localcontext() as context:
+            context.prec = 80
+            self.assertEqual(canonical_json({"value": left}), left_json)
+            self.assertEqual(digest("number", {"value": left}), left_digest)
+        self.assertNotEqual(left_json, right_json)
+        self.assertNotEqual(left_digest, right_digest)
+
 
 class _RecordingWriter:
     def __init__(self) -> None:
@@ -151,6 +168,48 @@ class StoreTests(unittest.TestCase):
                 )
             self.assertTrue(path.read_bytes().endswith(b"\n"))
 
+    def test_torn_tail_recovery_truncates_and_fsyncs_without_rewriting_prefix(self) -> None:
+        """Replacing the stream during recovery could lose fsynced rows on a crash."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with JsonlStore(root) as store:
+                store.append("raw_scores", observation())
+            path = root / "raw" / "raw_scores.jsonl"
+            prefix = path.read_bytes()
+            path.write_bytes(prefix + b'{"record_id":"torn"')
+            calls: list[tuple[Path, int]] = []
+
+            def truncate_and_fsync(candidate: Path, offset: int) -> None:
+                calls.append((candidate, offset))
+                with candidate.open("r+b") as file:
+                    file.truncate(offset)
+                    file.flush()
+                    __import__("os").fsync(file.fileno())
+
+            with JsonlStore(root, truncate_and_fsync=truncate_and_fsync):
+                pass
+            self.assertEqual(calls, [(path, len(prefix))])
+            self.assertEqual(path.read_bytes(), prefix)
+
+    def test_torn_tail_recovery_failure_leaves_committed_prefix_untouched(self) -> None:
+        """A failed recovery must not replace or rewrite durable prefix bytes."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with JsonlStore(root) as store:
+                store.append("raw_scores", observation())
+            path = root / "raw" / "raw_scores.jsonl"
+            original = path.read_bytes()
+            torn = original + b'{"record_id":"torn"'
+            path.write_bytes(torn)
+
+            def failed_truncate(candidate: Path, offset: int) -> None:
+                self.assertEqual(candidate.read_bytes()[:offset], original)
+                raise OSError("simulated recovery crash")
+
+            with self.assertRaisesRegex(OSError, "simulated recovery crash"):
+                JsonlStore(root, truncate_and_fsync=failed_truncate)
+            self.assertEqual(path.read_bytes(), torn)
+
     def test_open_rejects_corrupt_committed_rows(self) -> None:
         """Ignoring a complete bad row would make replay evidence silently incomplete."""
         with tempfile.TemporaryDirectory() as directory:
@@ -170,6 +229,35 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(writer.fsynced)
         self.assertEqual(len(writer.writes), 1)
         self.assertTrue(writer.writes[0].endswith(b"\n"))
+
+    def test_first_append_fsyncs_the_stream_directory_before_acknowledging(self) -> None:
+        """A new stream filename can disappear after a crash without directory fsync."""
+        writer = _RecordingWriter()
+        directories: list[Path] = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with JsonlStore(
+                root,
+                writer_factory=lambda _: writer,
+                fsync_directory=directories.append,
+            ) as store:
+                self.assertTrue(store.append("raw_scores", observation()))
+                self.assertTrue(store.append("raw_scores", observation("obs-2")))
+            self.assertEqual(directories, [root / "raw"])
+
+    def test_records_returns_defensive_deep_copies(self) -> None:
+        """Exposed nested records could diverge in-memory replay inputs from disk."""
+        record = {"record_id": "generic-1", "payload": {"values": ["original"]}}
+        with tempfile.TemporaryDirectory() as directory:
+            with JsonlStore(Path(directory)) as store:
+                store.append("derived_generic", record)
+                returned = next(store.records("derived_generic"))
+                returned["record_id"] = "changed"
+                returned["payload"]["values"].append("changed")
+                self.assertEqual(
+                    list(store.records("derived_generic")),
+                    [record],
+                )
 
 
 if __name__ == "__main__":

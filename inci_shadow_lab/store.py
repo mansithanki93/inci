@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -48,14 +49,40 @@ class _FileWriter:
 
 
 WriterFactory = Callable[[Path], _Writer]
+DirectoryFsync = Callable[[Path], None]
+TruncateAndFsync = Callable[[Path, int], None]
+
+
+def _fsync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _truncate_and_fsync(path: Path, offset: int) -> None:
+    with path.open("r+b") as file:
+        file.truncate(offset)
+        file.flush()
+        os.fsync(file.fileno())
 
 
 class JsonlStore:
     """A per-stream append-only JSONL store with crash-tail recovery."""
 
-    def __init__(self, root: Path | str, *, writer_factory: WriterFactory | None = None) -> None:
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        writer_factory: WriterFactory | None = None,
+        fsync_directory: DirectoryFsync | None = None,
+        truncate_and_fsync: TruncateAndFsync | None = None,
+    ) -> None:
         self.root = Path(root)
         self._writer_factory = writer_factory or _FileWriter
+        self._fsync_directory = fsync_directory or _fsync_directory
+        self._truncate_and_fsync = truncate_and_fsync or _truncate_and_fsync
         self._index: dict[str, dict[str, str]] = {}
         self._records: dict[str, list[dict[str, Any]]] = {}
         self._writers: dict[str, _Writer] = {}
@@ -109,7 +136,7 @@ class JsonlStore:
             final = position == len(rows) - 1
             if not line.endswith(b"\n"):
                 if final:
-                    path.write_bytes(content[:good_offset])
+                    self._truncate_and_fsync(path, good_offset)
                     break
                 raise StreamCorruptionError("committed_row_missing_newline")
             try:
@@ -148,17 +175,21 @@ class JsonlStore:
             raise ConflictingRecordError("duplicate_record_id_conflict")
         data = canonical_json_bytes(row) + b"\n"
         writer = self._writers.get(stream)
+        path = self._path(stream)
+        created = writer is None and not path.exists()
         if writer is None:
-            writer = self._writer_factory(self._path(stream))
+            writer = self._writer_factory(path)
             self._writers[stream] = writer
         written = writer.write(data)
         if written != len(data):
             raise OSError("short_stream_write")
         writer.flush()
         writer.fsync()
+        if created:
+            self._fsync_directory(path.parent)
         self._remember(stream, row["record_id"], record_digest, primitive)
         return True
 
     def records(self, stream: str) -> Iterator[dict[str, Any]]:
         self._category(stream)
-        yield from tuple(self._records.get(stream, ()))
+        yield from (deepcopy(record) for record in self._records.get(stream, ()))
