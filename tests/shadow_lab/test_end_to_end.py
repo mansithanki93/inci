@@ -106,6 +106,82 @@ class SyntheticEndToEndTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ReplayVerifier(root).verify()
 
+    def test_replay_recomputes_adaptive_prediction_sequence(self) -> None:
+        from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
+        from inci_shadow_lab.paper_broker import PaperBroker
+        from inci_shadow_lab.replay import ReplayVerifier
+        from inci_shadow_lab.runtime import ShadowRuntime
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prematch, adaptive, trade_value = artifacts()
+            runtime = ShadowRuntime(store=JsonlStore(root), binding=binding(), prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: snapshot("0", 0).received_at - timedelta(minutes=1))
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            prediction = next(runtime.store.records("derived_adaptive_predictions"))
+            forged = {"record_id": prediction["record_id"], "prediction": dict(prediction["prediction"])}
+            forged["prediction"]["probability_a"] = "0.999"
+            forged["prediction"]["prediction_id"] = "f" * 64
+            forged["record_id"] = "f" * 64
+            runtime.store.append("derived_adaptive_predictions", forged)
+            runtime.store.close()
+            with self.assertRaises(ValueError):
+                ReplayVerifier(root).verify()
+
+    def test_replay_recomputes_horizon_and_final_settlement_labels(self) -> None:
+        """A self-consistent forged label must not pass replay verification."""
+        from inci_shadow_lab.kalshi_public import KalshiMarket, KalshiSettlement, SettlementState
+        from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
+        from inci_shadow_lab.paper_broker import PaperBroker
+        from inci_shadow_lab.replay import ReplayVerifier
+        from inci_shadow_lab.runtime import ShadowRuntime
+        from inci_shadow_lab.contracts import PlayerSide, Terminal, TerminalStatus
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prematch, adaptive, trade_value = artifacts()
+            runtime = ShadowRuntime(store=JsonlStore(root), binding=binding(), prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: snapshot("0", 0).received_at - timedelta(minutes=1))
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            runtime.label_horizons(books=books(60) + books(90) + books(330))
+            markets = (
+                KalshiMarket("market-a", "a-yes", "event-1", "finalized", snapshot("0", 400).received_at, KalshiSettlement(SettlementState.FINALIZED, Decimal("1"), snapshot("0", 390).received_at), "d" * 64),
+                KalshiMarket("market-b", "b-yes", "event-1", "finalized", snapshot("0", 400).received_at, KalshiSettlement(SettlementState.FINALIZED, Decimal("0"), snapshot("0", 390).received_at), "e" * 64),
+            )
+            runtime.reconcile_settlement(markets=markets, terminal=Terminal("terminal-1", "match-1", snapshot("0", 400).received_at, TerminalStatus.COMPLETED, PlayerSide.A))
+            runtime.store.close()
+            ReplayVerifier(root).verify()
+
+            with JsonlStore(root) as store:
+                forged = dict(next(store.records("derived_horizon_labels")))
+                forged["net_pnl"] = "999"
+                payload = {key: value for key, value in forged.items() if key != "record_id"}
+                forged["record_id"] = record_id("horizon_label", payload)
+                store.append("derived_horizon_labels", forged)
+            with self.assertRaises(ValueError):
+                ReplayVerifier(root).verify()
+
+    def test_replay_uses_each_reconciliation_run_not_the_final_book_union(self) -> None:
+        from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
+        from inci_shadow_lab.paper_broker import PaperBroker
+        from inci_shadow_lab.replay import ReplayVerifier
+        from inci_shadow_lab.runtime import ShadowRuntime
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prematch, adaptive, trade_value = artifacts()
+            runtime = ShadowRuntime(store=JsonlStore(root), binding=binding(), prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: snapshot("0", 0).received_at - timedelta(minutes=1))
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            runtime.label_horizons(books=books(60) + books(90) + books(330))
+            runtime.label_horizons(books=books(61) + books(91) + books(331))
+            runtime.store.close()
+            # WAIT labels are evidence-independent and therefore idempotent;
+            # both BUY legs receive new causal-book labels on the second run.
+            self.assertEqual(ReplayVerifier(root).verify().horizon_label_count, 15)
+
     def test_completed_training_freezes_new_artifacts_before_unseen_evaluation(self) -> None:
         """Synthetic history trains before the untouched held-out match report."""
         from inci_shadow_lab.report import EvaluationLedger, evaluate_test_once

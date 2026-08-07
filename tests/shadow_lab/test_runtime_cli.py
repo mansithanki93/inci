@@ -170,6 +170,30 @@ class RuntimeCollectionTests(unittest.TestCase):
             self.assertEqual(tuple(store.records("derived_actions")), ())
             self.assertEqual(tuple(store.records("derived_fills")), ())
 
+    def test_incomplete_horizon_reconciliation_poisoned_and_refused_on_restart(self) -> None:
+        from inci_shadow_lab.runtime import RuntimeError as ShadowRuntimeError
+
+        class FailingLabelStore(JsonlStore):
+            def append(self, stream, record):
+                if stream == "derived_horizon_labels":
+                    raise OSError("label durability failure")
+                return super().append(stream, record)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = self.make_runtime(root, store=FailingLabelStore(root))
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            with self.assertRaises(OSError):
+                runtime.label_horizons(books=books(60) + books(90) + books(330))
+            with self.assertRaises(ShadowRuntimeError):
+                runtime.collect_once(snapshot("30", 60), raw_payload={"n": 2}, books=books(60))
+            runtime.store.close()
+            restarted = self.make_runtime(root)
+            with self.assertRaises(ShadowRuntimeError):
+                restarted.start(match(), prematch_probability=Decimal("0.5"))
+
     def test_horizons_and_final_settlement_are_persisted_for_all_three_actions(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.make_runtime(Path(directory))

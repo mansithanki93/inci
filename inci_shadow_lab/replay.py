@@ -7,8 +7,11 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+from .adaptive import AdaptiveArtifact, AdaptiveSession
 from .canonical import digest, record_id, to_primitive
-from .contracts import Binding, BookLevel, MarketBook, PlayerSide, Score, Transition, TransitionKind
+from .contracts import Action, ActionKind, Binding, BookLevel, Fill, FillOutcome, MarketBook, PlayerSide, Score, Terminal, TerminalStatus, Transition, TransitionKind
+from .kalshi_public import KalshiMarket, KalshiSettlement, SettlementState
+from .labels import HorizonLabeler, SettlementLabeler
 from .live_tennis import LiveTennisMatch, LiveTennisScore
 from .store import JsonlStore
 from .tennis_transition import classify_transition
@@ -50,6 +53,12 @@ class ReplayVerifier:
             books = tuple(store.records("raw_market_books"))
             bindings = tuple(store.records("derived_bindings"))
             configs = tuple(store.records("derived_runtime_configs"))
+            broker_runs = tuple(store.records("derived_broker_runs"))
+            markets = tuple(store.records("raw_kalshi_markets"))
+            terminals = tuple(store.records("derived_terminals"))
+            intents = tuple(store.records("derived_reconciliation_intents"))
+            completions = tuple(store.records("derived_reconciliation_completions"))
+            manifests = tuple(store.records("derived_match_manifests"))
         raw_digests = {item["observation"]["raw_digest"] for item in raw}
         snapshots = {item["observation"]["raw_digest"]: self._snapshot(item) for item in raw}
         action_ids = {item["record_id"] for item in actions}
@@ -68,7 +77,9 @@ class ReplayVerifier:
         if len(actions) != len(action_ids) or any(item["action_id"] not in action_ids for item in fills):
             raise ReplayError("action_or_fill_reference_invalid")
         books_by_id = {item["record_id"]: item for item in books}
-        self._recompute_opportunities(transitions, actions, fills, books, bindings, configs)
+        self._recompute_opportunities(transitions, actions, fills, books, bindings, configs, broker_runs)
+        self._recompute_labels(actions, fills, books, markets, horizon, settlement, terminals, intents, completions, configs)
+        self._verify_terminals(terminals, raw)
         seen_fill_actions: set[str] = set()
         for item in fills:
             if item["action_id"] in seen_fill_actions:
@@ -106,13 +117,7 @@ class ReplayVerifier:
             stored_digest = payload.pop("artifact_digest", None)
             if stored_digest != item["artifact_digest"] or digest(domains[item["kind"]], payload) != stored_digest:
                 raise ReplayError("artifact_digest_mismatch")
-        adaptive_digests = {item["artifact_digest"] for item in artifacts if item["kind"] == "adaptive"}
-        for item in predictions:
-            if set(item) != {"record_id", "prediction"} or type(item["prediction"]) is not dict:
-                raise ReplayError("prediction_evidence_invalid")
-            prediction = item["prediction"]
-            if item["record_id"] != prediction.get("prediction_id") or prediction.get("artifact_digest") not in adaptive_digests:
-                raise ReplayError("prediction_artifact_reference_invalid")
+        self._recompute_predictions(raw, manifests, artifacts, predictions)
         groups: dict[str, set[str]] = {}
         for action in actions:
             groups.setdefault(action["opportunity_id"], set()).add(action["action"])
@@ -120,8 +125,62 @@ class ReplayVerifier:
             raise ReplayError("opportunity_actions_invalid")
         return ReplaySummary(len(raw), len(transitions), len(actions), len(fills), len(horizon), len(settlement))
 
-    def _recompute_opportunities(self, transitions, actions, fills, books, bindings, configs) -> None:
-        if not actions:
+    def _recompute_predictions(self, raw_rows, manifests, artifact_rows, prediction_rows) -> None:
+        artifact_by_digest: dict[str, AdaptiveArtifact] = {}
+        for row in artifact_rows:
+            if row["kind"] != "adaptive":
+                continue
+            value = row["artifact"]
+            try:
+                artifact = AdaptiveArtifact(
+                    artifact_version=value["artifact_version"], training_kind=value["training_kind"], claim_status=value["claim_status"],
+                    edge_claim=value["edge_claim"], cutoff=self._timestamp(value["cutoff"]), source_digests=tuple(value["source_digests"]),
+                    feature_order=tuple(value["feature_order"]), coefficients=tuple(Decimal(item) for item in value["coefficients"]),
+                    point_coefficients=tuple(Decimal(item) for item in value["point_coefficients"]), artifact_digest=value["artifact_digest"],
+                )
+            except (KeyError, TypeError, ValueError) as error:
+                raise ReplayError("adaptive_artifact_reconstruction_invalid") from error
+            artifact_by_digest[artifact.artifact_digest] = artifact
+        snapshots_by_match: dict[str, list[LiveTennisScore]] = {}
+        for row in raw_rows:
+            snapshot = self._snapshot(row)
+            snapshots_by_match.setdefault(snapshot.match.match_id, []).append(snapshot)
+        expected: dict[str, dict[str, object]] = {}
+        seen_matches: set[str] = set()
+        for manifest in manifests:
+            try:
+                match_id = manifest["match_id"]
+                pins = dict(manifest["artifact_digests"])
+                artifact = artifact_by_digest[pins["adaptive"]]
+                prematch = Decimal(manifest["prematch_probability"])
+                snapshots = snapshots_by_match.get(match_id, ())
+            except (KeyError, TypeError, ValueError) as error:
+                raise ReplayError("prediction_manifest_invalid") from error
+            if type(match_id) is not str or match_id in seen_matches:
+                raise ReplayError("prediction_manifest_invalid")
+            seen_matches.add(match_id)
+            if not snapshots:
+                continue
+            session = AdaptiveSession(artifact, prematch_probability=prematch, started_at=snapshots[0].received_at)
+            for previous, current in zip(snapshots, snapshots[1:], strict=False):
+                classification = classify_transition(previous, current)
+                if classification.actionable:
+                    prediction = session.predict(previous, current)
+                    primitive = to_primitive(prediction)
+                    assert isinstance(primitive, dict)
+                    expected[prediction.prediction_id] = {"record_id": prediction.prediction_id, "prediction": primitive}
+                else:
+                    session.rebase(current)
+        actual: dict[str, dict[str, object]] = {}
+        for row in prediction_rows:
+            if set(row) != {"record_id", "prediction"} or type(row["prediction"]) is not dict or row["record_id"] != row["prediction"].get("prediction_id"):
+                raise ReplayError("prediction_evidence_invalid")
+            actual[row["record_id"]] = row
+        if actual != expected:
+            raise ReplayError("prediction_recomputation_mismatch")
+
+    def _recompute_opportunities(self, transitions, actions, fills, books, bindings, configs, broker_runs) -> None:
+        if not actions and not broker_runs:
             return
         if len(bindings) != 1 or len(configs) != 1:
             raise ReplayError("replay_binding_or_config_missing")
@@ -136,18 +195,110 @@ class ReplayVerifier:
         except (KeyError, TypeError, ValueError) as error:
             raise ReplayError("replay_config_invalid") from error
         stored_actions = {item["record_id"]: item for item in actions}
-        stored_fills = {item["action_id"]: item for item in fills}
-        for item in transitions:
-            if item["kind"] not in {TransitionKind.ADJACENT_A.value, TransitionKind.ADJACENT_B.value}:
-                continue
-            transition = Transition(item["record_id"], item["match_id"], item["previous_observation_digest"], item["current_observation_digest"], self._timestamp(item["occurred_at"]), TransitionKind(item["kind"]))
-            expected = broker.simulate(match_id=transition.match_id, transition_digest=digest("derived_transition", transition), decided_at=transition.occurred_at, binding=binding, requested_quantity=Decimal(config["requested_quantity"]), books=captured)
+        stored_fills = {item["record_id"]: item for item in fills}
+        transitions_by_id = {item["record_id"]: item for item in transitions}
+        books_by_id = {book.record_id: book for book in captured}
+        expected_action_ids: set[str] = set()
+        expected_fill_ids: set[str] = set()
+        for row in broker_runs:
+            payload = {key: value for key, value in row.items() if key != "record_id"}
+            required = {"match_id", "transition_id", "book_ids", "action_ids", "fill_ids"}
+            if set(payload) != required or row["record_id"] != record_id("paper_broker_run", payload):
+                raise ReplayError("broker_run_invalid")
+            try:
+                transition_row = transitions_by_id[payload["transition_id"]]
+                run_books = tuple(books_by_id[value] for value in payload["book_ids"])
+                transition = Transition(transition_row["record_id"], transition_row["match_id"], transition_row["previous_observation_digest"], transition_row["current_observation_digest"], self._timestamp(transition_row["occurred_at"]), TransitionKind(transition_row["kind"]))
+            except (KeyError, TypeError, ValueError) as error:
+                raise ReplayError("broker_run_input_missing") from error
+            if transition.match_id != payload["match_id"] or transition.kind not in {TransitionKind.ADJACENT_A, TransitionKind.ADJACENT_B}:
+                raise ReplayError("broker_run_transition_invalid")
+            expected = broker.simulate(match_id=transition.match_id, transition_digest=digest("derived_transition", transition), decided_at=transition.occurred_at, binding=binding, requested_quantity=Decimal(config["requested_quantity"]), books=run_books)
+            if tuple(item.record_id for item in expected.actions) != tuple(payload["action_ids"]) or tuple(item.record_id for item in expected.fills) != tuple(payload["fill_ids"]):
+                raise ReplayError("broker_run_outputs_mismatch")
             for action in expected.actions:
                 if to_primitive(action) != stored_actions.get(action.record_id):
                     raise ReplayError("action_recomputation_mismatch")
             for fill in expected.fills:
-                if to_primitive(fill) != stored_fills.get(fill.action_id):
+                if to_primitive(fill) != stored_fills.get(fill.record_id):
                     raise ReplayError("fill_recomputation_mismatch")
+            expected_action_ids.update(payload["action_ids"])
+            expected_fill_ids.update(payload["fill_ids"])
+        if set(stored_actions) != expected_action_ids or set(stored_fills) != expected_fill_ids:
+            raise ReplayError("unbound_broker_outputs")
+
+    def _recompute_labels(self, action_rows, fill_rows, book_rows, market_rows, horizon_rows, settlement_rows, terminal_rows, intents, completions, configs) -> None:
+        if not action_rows and not (horizon_rows or settlement_rows or intents or completions):
+            return
+        if len(configs) != 1:
+            raise ReplayError("replay_config_missing")
+        try:
+            actions = {row["record_id"]: Action(row["record_id"], row["opportunity_id"], ActionKind(row["action"]), self._timestamp(row["decided_at"]), Decimal(row["requested_quantity"])) for row in action_rows}
+            fills = {row["record_id"]: Fill(row["record_id"], row["action_id"], row["market_ticker"], row["source_book_id"], row["source_book_raw_digest"], self._timestamp(row["causal_target_at"]), row["simulated_latency_ms"], row["staleness_window_ms"], FillOutcome(row["outcome"]), self._timestamp(row["filled_at"]), Decimal(row["quantity"]), None if row["vwap"] is None else Decimal(row["vwap"]), Decimal(row["fee"]), tuple(BookLevel(Decimal(level["price"]), Decimal(level["quantity"])) for level in row["depth_walk"])) for row in fill_rows}
+            books = {row["record_id"]: MarketBook(row["record_id"], row["market_ticker"], self._timestamp(row["captured_at"]), tuple(BookLevel(Decimal(level["price"]), Decimal(level["quantity"])) for level in row["bids"]), tuple(BookLevel(Decimal(level["price"]), Decimal(level["quantity"])) for level in row["asks"]), row["raw_digest"]) for row in book_rows}
+            markets = {row["record_id"]: KalshiMarket(row["record_id"], row["market_ticker"], row["event_ticker"], row["lifecycle"], self._timestamp(row["captured_at"]), KalshiSettlement(SettlementState(row["settlement"]["state"]), None if row["settlement"]["yes_payout"] is None else Decimal(row["settlement"]["yes_payout"]), None if row["settlement"]["settled_at"] is None else self._timestamp(row["settlement"]["settled_at"])), row["source_digest"]) for row in market_rows}
+            lateness = timedelta(milliseconds=configs[0]["horizon_max_lateness_ms"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ReplayError("replay_label_input_invalid") from error
+        completed: set[str] = set()
+        for row in completions:
+            payload = {key: value for key, value in row.items() if key != "record_id"}
+            if set(payload) != {"intent_id"} or row["record_id"] != record_id("label_reconciliation_completion", payload):
+                raise ReplayError("reconciliation_completion_invalid")
+            completed.add(row["intent_id"])
+        intent_ids = {row.get("record_id") for row in intents}
+        if completed - intent_ids:
+            raise ReplayError("reconciliation_completion_source_missing")
+        if intent_ids - completed:
+            raise ReplayError("reconciliation_incomplete")
+        actual = {"horizon": {row["record_id"]: row for row in horizon_rows}, "settlement": {row["record_id"]: row for row in settlement_rows}}
+        expected_ids = {"horizon": set(), "settlement": set()}
+        terminal_ids = {row["record_id"] for row in terminal_rows}
+        for row in intents:
+            payload = {key: value for key, value in row.items() if key != "record_id"}
+            required = {"match_id", "kind", "action_ids", "fill_ids", "book_ids", "market_ids", "label_ids", "terminal_id"}
+            if set(payload) != required or payload["kind"] not in expected_ids or row["record_id"] != record_id("label_reconciliation_intent", payload):
+                raise ReplayError("reconciliation_intent_invalid")
+            try:
+                action_input = tuple(actions[value] for value in payload["action_ids"])
+                fill_input = tuple(fills[value] for value in payload["fill_ids"])
+                book_input = tuple(books[value] for value in payload["book_ids"])
+                market_input = tuple(markets[value] for value in payload["market_ids"])
+            except (KeyError, TypeError) as error:
+                raise ReplayError("reconciliation_input_missing") from error
+            if payload["terminal_id"] is not None and payload["terminal_id"] not in terminal_ids:
+                raise ReplayError("reconciliation_terminal_missing")
+            if payload["kind"] == "horizon":
+                expected = tuple(to_primitive(item) for item in HorizonLabeler(max_lateness=lateness).label(actions=action_input, fills=fill_input, books=book_input, markets=market_input))
+            else:
+                expected = tuple(to_primitive(item) for item in SettlementLabeler().reconcile(actions=action_input, fills=fill_input, markets=market_input))
+            if tuple(item["record_id"] for item in expected) != tuple(payload["label_ids"]):
+                raise ReplayError("reconciliation_label_ids_mismatch")
+            for item in expected:
+                if actual[payload["kind"]].get(item["record_id"]) != item:
+                    raise ReplayError("label_recomputation_mismatch")
+            expected_ids[payload["kind"]].update(payload["label_ids"])
+        if set(actual["horizon"]) != expected_ids["horizon"] or set(actual["settlement"]) != expected_ids["settlement"]:
+            raise ReplayError("unbound_or_missing_labels")
+
+    def _verify_terminals(self, terminals, raw) -> None:
+        latest_by_match: dict[str, datetime] = {}
+        for item in raw:
+            try:
+                match_id = item["observation"]["match_id"]
+                received_at = self._timestamp(item["observation"]["received_at"])
+            except (KeyError, TypeError) as error:
+                raise ReplayError("raw_snapshot_invalid") from error
+            if type(match_id) is not str:
+                raise ReplayError("raw_snapshot_invalid")
+            latest_by_match[match_id] = max(received_at, latest_by_match.get(match_id, received_at))
+        for row in terminals:
+            try:
+                terminal = Terminal(row["record_id"], row["match_id"], self._timestamp(row["ended_at"]), TerminalStatus(row["status"]), None if row["result"] is None else PlayerSide(row["result"]))
+            except (KeyError, TypeError, ValueError) as error:
+                raise ReplayError("terminal_invalid") from error
+            if terminal.ended_at < latest_by_match.get(terminal.match_id, terminal.ended_at):
+                raise ReplayError("terminal_before_evidence")
 
     @staticmethod
     def _snapshot(row: dict[str, object]) -> LiveTennisScore:

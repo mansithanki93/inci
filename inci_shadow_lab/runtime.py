@@ -210,6 +210,7 @@ class ShadowRuntime:
                 self.store.append("derived_actions", action)
             for fill in opportunity.fills:
                 self.store.append("derived_fills", fill)
+            self._persist_broker_run(transition, books, opportunity)
         except Exception:
             self._poisoned = True
             raise
@@ -266,8 +267,15 @@ class ShadowRuntime:
         self._persist_raw_books(books)
         self._persist_raw_markets(markets)
         labels = tuple(label for opportunity in self._opportunities.values() for label in self._horizon_labeler.label(actions=opportunity.actions, fills=opportunity.fills, books=books, markets=markets))
-        for label in labels:
-            self.store.append("derived_horizon_labels", label)
+        intent = self._reconciliation_intent("horizon", labels, books, markets, None)
+        try:
+            self.store.append("derived_reconciliation_intents", intent)
+            for label in labels:
+                self.store.append("derived_horizon_labels", label)
+            self._complete_reconciliation(intent)
+        except Exception:
+            self._poisoned = True
+            raise
         return labels
 
     def reconcile_settlement(self, *, markets: tuple[KalshiMarket, ...], terminal: Terminal | None = None) -> tuple[Any, ...]:
@@ -277,13 +285,65 @@ class ShadowRuntime:
         if terminal is not None:
             if type(terminal) is not Terminal or terminal.match_id != self._binding.match_id:
                 raise RuntimeError("terminal_invalid")
-            self.store.append("derived_terminals", terminal)
         labels = tuple(label for opportunity in self._opportunities.values() for label in self._settlement_labeler.reconcile(actions=opportunity.actions, fills=opportunity.fills, markets=markets))
-        for label in labels:
-            self.store.append("derived_settlement_labels", label)
+        intent = self._reconciliation_intent("settlement", labels, (), markets, terminal)
+        try:
+            self.store.append("derived_reconciliation_intents", intent)
+            if terminal is not None:
+                self.store.append("derived_terminals", terminal)
+            for label in labels:
+                self.store.append("derived_settlement_labels", label)
+            self._complete_reconciliation(intent)
+        except Exception:
+            self._poisoned = True
+            raise
         if terminal is not None:
             self._manifest = None
         return labels
+
+    def _reconciliation_intent(
+        self,
+        kind: str,
+        labels: tuple[Any, ...],
+        books: tuple[Any, ...],
+        markets: tuple[KalshiMarket, ...],
+        terminal: Terminal | None,
+    ) -> dict[str, Any]:
+        if kind not in {"horizon", "settlement"}:
+            raise RuntimeError("reconciliation_kind_invalid")
+        actions = tuple(action for opportunity in self._opportunities.values() for action in opportunity.actions)
+        fills = tuple(fill for opportunity in self._opportunities.values() for fill in opportunity.fills)
+        payload = {
+            "match_id": self._binding.match_id,
+            "kind": kind,
+            "action_ids": tuple(action.record_id for action in actions),
+            "fill_ids": tuple(fill.record_id for fill in fills),
+            "book_ids": tuple(book.record_id for book in books),
+            "market_ids": tuple(market.record_id for market in markets),
+            "label_ids": tuple(label.record_id for label in labels),
+            "terminal_id": None if terminal is None else terminal.record_id,
+        }
+        return {"record_id": record_id("label_reconciliation_intent", payload), **payload}
+
+    def _complete_reconciliation(self, intent: dict[str, Any]) -> None:
+        payload = {"intent_id": intent["record_id"]}
+        self.store.append(
+            "derived_reconciliation_completions",
+            {"record_id": record_id("label_reconciliation_completion", payload), **payload},
+        )
+
+    def _persist_broker_run(self, transition: Transition, books: tuple[Any, ...], opportunity: PaperOpportunity) -> None:
+        payload = {
+            "match_id": transition.match_id,
+            "transition_id": transition.record_id,
+            "book_ids": tuple(book.record_id for book in books),
+            "action_ids": tuple(action.record_id for action in opportunity.actions),
+            "fill_ids": tuple(fill.record_id for fill in opportunity.fills),
+        }
+        self.store.append(
+            "derived_broker_runs",
+            {"record_id": record_id("paper_broker_run", payload), **payload},
+        )
 
     def _persist_raw_snapshot(self, snapshot: LiveTennisScore, raw_payload: object) -> ProviderObservation:
         if snapshot.provider_at is None:
@@ -332,6 +392,9 @@ class ShadowRuntime:
         manifests = tuple(item for item in self.store.records("derived_match_manifests") if item["match_id"] == match.match_id)
         if not manifests:
             return None
+        completed = {row["intent_id"] for row in self.store.records("derived_reconciliation_completions")}
+        if any(row.get("match_id") == match.match_id and row["record_id"] not in completed for row in self.store.records("derived_reconciliation_intents")):
+            raise RuntimeError("reconciliation_incomplete")
         if len(manifests) != 1:
             raise RuntimeError("manifest_history_invalid")
         item = manifests[0]
