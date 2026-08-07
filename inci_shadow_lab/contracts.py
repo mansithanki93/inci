@@ -52,9 +52,27 @@ class FillOutcome(str, Enum):
 class LabelStatus(str, Enum):
     AVAILABLE = "available"
     NO_FILL = "no_fill"
+    PARTIAL = "partial"
     CENSORED = "censored"
     UNRESOLVED = "unresolved"
     VOID = "void"
+
+
+class LabelReason(str, Enum):
+    """Why a horizon or settlement label has its explicit status."""
+
+    WAIT = "wait"
+    FILLED = "filled"
+    PARTIAL_LIQUIDATION = "partial_liquidation"
+    NO_LATER_BOOK = "no_later_book"
+    BOOK_OUTSIDE_WINDOW = "book_outside_window"
+    EMPTY_DEPTH = "empty_depth"
+    EMPTY_BID_DEPTH = "empty_bid_depth"
+    CAPTURE_GAP = "capture_gap"
+    MARKET_CLOSED = "market_closed"
+    SETTLEMENT_FINALIZED = "settlement_finalized"
+    SETTLEMENT_UNRESOLVED = "settlement_unresolved"
+    SETTLEMENT_VOID = "settlement_void"
 
 
 class TerminalStatus(str, Enum):
@@ -326,6 +344,155 @@ class Labels:
             raise ContractError("label_status_invalid")
         if self.net_pnl is not None:
             _require_decimal(self.net_pnl, "net_pnl")
+        object.__setattr__(self, "labeled_at", _require_utc(self.labeled_at, "labeled_at"))
+
+
+@dataclass(frozen=True, slots=True)
+class HorizonLabel:
+    """One replayable liquidation label for a filled action at one horizon."""
+
+    record_id: str
+    action_id: str
+    market_ticker: str | None
+    horizon_seconds: int
+    status: LabelStatus
+    reason: LabelReason
+    target_at: datetime
+    max_lateness_ms: int
+    source_book_id: str | None
+    source_book_raw_digest: str | None
+    closure_market_id: str | None
+    closure_market_raw_digest: str | None
+    closure_market_lifecycle: str | None
+    closure_market_captured_at: datetime | None
+    buy_quantity: Decimal
+    buy_vwap: Decimal | None
+    buy_fee: Decimal
+    quantity: Decimal
+    residual_quantity: Decimal
+    sell_vwap: Decimal | None
+    sell_fee: Decimal | None
+    sell_depth_walk: tuple[BookLevel, ...]
+    realized_pnl: Decimal | None
+    net_pnl: Decimal | None
+    labeled_at: datetime
+
+    def __post_init__(self) -> None:
+        _require_text(self.record_id, "record_id")
+        _require_text(self.action_id, "action_id")
+        if self.market_ticker is not None:
+            _require_text(self.market_ticker, "market_ticker")
+        _require_int(self.horizon_seconds, "horizon_seconds", minimum=0)
+        if not isinstance(self.status, LabelStatus) or not isinstance(self.reason, LabelReason):
+            raise ContractError("horizon_label_status_invalid")
+        object.__setattr__(self, "target_at", _require_utc(self.target_at, "target_at"))
+        _require_int(self.max_lateness_ms, "max_lateness_ms")
+        if self.source_book_id is None:
+            if self.source_book_raw_digest is not None:
+                raise ContractError("horizon_source_book_invalid")
+        else:
+            _require_text(self.source_book_id, "source_book_id")
+            _require_digest(self.source_book_raw_digest, "source_book_raw_digest")
+        closure_values = (
+            self.closure_market_id, self.closure_market_raw_digest,
+            self.closure_market_lifecycle, self.closure_market_captured_at,
+        )
+        if self.closure_market_id is None:
+            if any(value is not None for value in closure_values[1:]):
+                raise ContractError("closure_market_invalid")
+        else:
+            _require_text(self.closure_market_id, "closure_market_id")
+            _require_digest(self.closure_market_raw_digest, "closure_market_raw_digest")
+            _require_text(self.closure_market_lifecycle, "closure_market_lifecycle")
+            object.__setattr__(self, "closure_market_captured_at", _require_utc(self.closure_market_captured_at, "closure_market_captured_at"))
+        _require_decimal(self.buy_quantity, "buy_quantity", minimum=Decimal("0"))
+        if self.buy_vwap is not None:
+            _require_decimal(self.buy_vwap, "buy_vwap", minimum=Decimal("0"), maximum=Decimal("1"), inclusive_minimum=False)
+        _require_decimal(self.buy_fee, "buy_fee", minimum=Decimal("0"))
+        _require_decimal(self.quantity, "liquidation_quantity", minimum=Decimal("0"))
+        _require_decimal(self.residual_quantity, "residual_quantity", minimum=Decimal("0"))
+        if self.quantity + self.residual_quantity != self.buy_quantity:
+            raise ContractError("horizon_quantity_invalid")
+        if self.sell_vwap is not None:
+            _require_decimal(self.sell_vwap, "sell_vwap", minimum=Decimal("0"), maximum=Decimal("1"), inclusive_minimum=False)
+        if self.sell_fee is not None:
+            _require_decimal(self.sell_fee, "sell_fee", minimum=Decimal("0"))
+        levels = _require_tuple(self.sell_depth_walk, "sell_depth_walk")
+        if any(not isinstance(level, BookLevel) for level in levels):
+            raise ContractError("sell_depth_walk_invalid")
+        for name in ("realized_pnl", "net_pnl"):
+            value = getattr(self, name)
+            if value is not None:
+                _require_decimal(value, name)
+        if self.quantity == 0 and (self.sell_vwap is not None or self.sell_fee is not None or levels):
+            raise ContractError("horizon_sell_details_invalid")
+        if self.quantity > 0 and (self.sell_vwap is None or self.sell_fee is None or not levels):
+            raise ContractError("horizon_sell_details_missing")
+        if self.reason is LabelReason.MARKET_CLOSED:
+            if self.status is not LabelStatus.CENSORED or self.closure_market_id is None:
+                raise ContractError("market_closed_label_invalid")
+        elif self.closure_market_id is not None:
+            raise ContractError("closure_market_unexpected")
+        if self.status is LabelStatus.PARTIAL and (self.reason is not LabelReason.PARTIAL_LIQUIDATION or self.net_pnl is not None or self.realized_pnl is None):
+            raise ContractError("partial_label_invalid")
+        if self.status is LabelStatus.CENSORED and (self.net_pnl is not None or self.realized_pnl is not None):
+            raise ContractError("censored_label_invalid")
+        if self.status is LabelStatus.NO_FILL and (self.net_pnl is not None or self.buy_quantity != 0):
+            raise ContractError("no_fill_label_invalid")
+        object.__setattr__(self, "labeled_at", _require_utc(self.labeled_at, "labeled_at"))
+
+
+@dataclass(frozen=True, slots=True)
+class SettlementLabel:
+    """One replayable authoritative settlement label for an action."""
+
+    record_id: str
+    action_id: str
+    market_ticker: str | None
+    status: LabelStatus
+    reason: LabelReason
+    source_market_id: str | None
+    source_market_raw_digest: str | None
+    settled_at: datetime | None
+    buy_quantity: Decimal
+    buy_vwap: Decimal | None
+    buy_fee: Decimal
+    payout: Decimal | None
+    net_pnl: Decimal | None
+    labeled_at: datetime
+
+    def __post_init__(self) -> None:
+        _require_text(self.record_id, "record_id")
+        _require_text(self.action_id, "action_id")
+        if self.market_ticker is not None:
+            _require_text(self.market_ticker, "market_ticker")
+        if not isinstance(self.status, LabelStatus) or not isinstance(self.reason, LabelReason):
+            raise ContractError("settlement_label_status_invalid")
+        if self.source_market_id is None:
+            if self.source_market_raw_digest is not None or self.settled_at is not None:
+                raise ContractError("settlement_source_invalid")
+        else:
+            _require_text(self.source_market_id, "source_market_id")
+            _require_digest(self.source_market_raw_digest, "source_market_raw_digest")
+            if self.settled_at is not None:
+                object.__setattr__(self, "settled_at", _require_utc(self.settled_at, "settled_at"))
+        _require_decimal(self.buy_quantity, "buy_quantity", minimum=Decimal("0"))
+        if self.buy_vwap is not None:
+            _require_decimal(self.buy_vwap, "buy_vwap", minimum=Decimal("0"), maximum=Decimal("1"), inclusive_minimum=False)
+        _require_decimal(self.buy_fee, "buy_fee", minimum=Decimal("0"))
+        if self.payout is not None:
+            _require_decimal(self.payout, "payout", minimum=Decimal("0"), maximum=Decimal("1"))
+        if self.net_pnl is not None:
+            _require_decimal(self.net_pnl, "net_pnl")
+        if self.status is LabelStatus.AVAILABLE and self.reason is LabelReason.SETTLEMENT_FINALIZED:
+            if self.source_market_id is None or self.settled_at is None or self.payout is None or self.net_pnl is None:
+                raise ContractError("finalized_settlement_label_invalid")
+        if self.status is LabelStatus.VOID and (self.source_market_id is None or self.settled_at is None or self.payout is not None or self.net_pnl is not None):
+            raise ContractError("void_settlement_label_invalid")
+        if self.status is LabelStatus.UNRESOLVED and (self.payout is not None or self.net_pnl is not None):
+            raise ContractError("unresolved_settlement_label_invalid")
+        if self.status is LabelStatus.NO_FILL and (self.buy_quantity != 0 or self.net_pnl is not None):
+            raise ContractError("no_fill_settlement_label_invalid")
         object.__setattr__(self, "labeled_at", _require_utc(self.labeled_at, "labeled_at"))
 
 
