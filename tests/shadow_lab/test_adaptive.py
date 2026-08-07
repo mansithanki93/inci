@@ -81,6 +81,8 @@ class AdaptiveSessionTests(unittest.TestCase):
         coefficients = [Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER]
         conservation = ADAPTIVE_FEATURE_ORDER.index("conservation_returning_leader_low_pressure")
         coefficients[conservation] = Decimal("2")
+        coefficients[ADAPTIVE_FEATURE_ORDER.index("recent_server_residual_a")] = Decimal("0.3")
+        coefficients[ADAPTIVE_FEATURE_ORDER.index("recent_return_residual_a")] = Decimal("-0.2")
         break_before = live(score(sets_a=1, sets_b=1, games_a=3, games_b=2, points_a="40", points_b="30", server=PlayerSide.B), 0)
         break_after = live(score(sets_a=1, sets_b=1, games_a=4, games_b=2, points_a="0", points_b="0", server=PlayerSide.A), 30)
         session = AdaptiveSession(artifact(coefficients=tuple(coefficients)), prematch_probability=Decimal("0.5"), started_at=START)
@@ -101,6 +103,7 @@ class AdaptiveSessionTests(unittest.TestCase):
 
         self.assertEqual(prediction.feature("conservation_returning_leader_low_pressure"), Decimal("1"))
         self.assertEqual(prediction.probability_a + mirrored.probability_a, Decimal("1"))
+        self.assertEqual(session.mirrored_prediction(previous, current), mirrored)
         negative_artifact = artifact(coefficients=tuple(-value for value in coefficients))
         self.assertEqual(negative_artifact.coefficients[conservation], Decimal("-2"))
 

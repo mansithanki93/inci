@@ -134,7 +134,7 @@ class AdaptiveTrainingRow:
 class AdaptiveSession:
     """A match-local mutable accumulator with a pinned immutable artifact."""
 
-    __slots__ = ("_artifact", "_break_a", "_consecutive_pressure", "_elapsed", "_last_probability", "_last_snapshot", "_match_id", "_points", "_prematch", "_recent_return", "_recent_server", "_started")
+    __slots__ = ("_artifact", "_break_a", "_consecutive_pressure", "_elapsed", "_last_probability", "_last_snapshot", "_match_id", "_points", "_pre_states", "_prematch", "_recent_return", "_recent_server", "_started")
 
     def __init__(self, artifact: AdaptiveArtifact, *, prematch_probability: Decimal, started_at: datetime) -> None:
         if type(artifact) is not AdaptiveArtifact:
@@ -155,6 +155,7 @@ class AdaptiveSession:
         self._last_probability = self._prematch
         self._match_id: str | None = None
         self._last_snapshot: LiveTennisScore | None = None
+        self._pre_states: dict[LiveTennisScore, tuple[Decimal, Decimal, Decimal, int, int, Decimal]] = {}
 
     def require_artifact(self, artifact: AdaptiveArtifact) -> None:
         if type(artifact) is not AdaptiveArtifact or artifact.artifact_digest != self._artifact.artifact_digest:
@@ -168,6 +169,7 @@ class AdaptiveSession:
             raise AdaptiveError("transition_time_invalid")
         if self._match_id is not None and (previous.match.match_id != self._match_id or current.match.match_id != self._match_id or previous != self._last_snapshot):
             raise AdaptiveError("session_chain_invalid")
+        self._pre_states[previous] = self._state()
         features = self._features(previous, current, classification.point_winner)
         with localcontext() as context:
             context.prec = _CONTEXT_PRECISION
@@ -184,21 +186,30 @@ class AdaptiveSession:
         )
         self._update_after(previous, current, classification.point_winner, point_probability, features)
         self._match_id, self._last_snapshot = previous.match.match_id, current
+        self._pre_states[current] = self._state()
         return output
 
     def mirrored_prediction(self, previous: LiveTennisScore, current: LiveTennisScore) -> AdaptivePrediction:
         """Evaluate the same frozen model under swapped player identities without mutating this session."""
-        mirror = AdaptiveSession(self._artifact, prematch_probability=_ONE - self._prematch, started_at=self._started)
-        mirror._break_a = -self._break_a
-        mirror._recent_server = -self._recent_server
-        mirror._recent_return = -self._recent_return
-        mirror._consecutive_pressure = self._consecutive_pressure
-        mirror._points = self._points
-        mirror._elapsed = self._elapsed
-        mirror._last_probability = _ONE - self._last_probability
+        state = self._pre_states.get(previous)
+        if state is None:
+            if self._match_id is not None:
+                raise AdaptiveError("mirror_prestate_missing")
+            state = self._state()
+        mirror = AdaptiveSession(_mirrored_artifact(self._artifact), prematch_probability=_ONE - self._prematch, started_at=self._started)
+        break_a, recent_server, recent_return, consecutive, points, last_probability = state
+        mirror._break_a = -break_a
+        mirror._recent_server = -recent_return
+        mirror._recent_return = -recent_server
+        mirror._consecutive_pressure = consecutive
+        mirror._points = points
+        mirror._last_probability = _ONE - last_probability
         mirror._match_id = previous.match.match_id
         mirror._last_snapshot = _swap_live(previous)
         return mirror.predict(_swap_live(previous), _swap_live(current))
+
+    def _state(self) -> tuple[Decimal, Decimal, Decimal, int, int, Decimal]:
+        return (self._break_a, self._recent_server, self._recent_return, self._consecutive_pressure, self._points, self._last_probability)
 
     def _features(self, previous: LiveTennisScore, current: LiveTennisScore, winner: PlayerSide) -> dict[str, Decimal]:
         score = previous.score
@@ -283,6 +294,19 @@ def _weight(features: dict[str, Decimal], prematch: Decimal = _HALF) -> Decimal:
     pressure = abs(features["break_point_a"]) + abs(features["game_point_a"]) + abs(features["tiebreak"])
     uncertainty = _ONE - abs(prematch - _HALF) * Decimal("2")
     return _ONE + pressure * Decimal("0.5") + uncertainty * Decimal("0.1")
+
+
+def _mirrored_artifact(artifact: AdaptiveArtifact) -> AdaptiveArtifact:
+    """Swap server/return coefficients so asymmetric residual channels remain equivariant."""
+    server = ADAPTIVE_FEATURE_ORDER.index("recent_server_residual_a")
+    returning = ADAPTIVE_FEATURE_ORDER.index("recent_return_residual_a")
+    coefficients = list(artifact.coefficients)
+    coefficients[server], coefficients[returning] = coefficients[returning], coefficients[server]
+    point = list(artifact.point_coefficients)
+    point_server = POINT_FEATURE_ORDER.index("recent_server_residual_a")
+    point_return = POINT_FEATURE_ORDER.index("recent_return_residual_a")
+    point[point_server], point[point_return] = point[point_return], point[point_server]
+    return AdaptiveArtifact.create(cutoff=artifact.cutoff, source_digests=artifact.source_digests, coefficients=tuple(coefficients), point_coefficients=tuple(point), training_kind=artifact.training_kind)
 
 
 def _swap_score(value: object):
