@@ -174,6 +174,7 @@ class AdaptiveSession:
             context.rounding = ROUND_HALF_EVEN
             baseline = (self._prematch / (_ONE - self._prematch)).ln()
             point_probability = _point_expectation(self._artifact, features)
+            features["surprise_a"] = (_ONE if classification.point_winner is PlayerSide.A else _ZERO) - point_probability
             probability = sigmoid(+(baseline + linear_score(self._artifact.coefficients, tuple(features[name] for name in ADAPTIVE_FEATURE_ORDER))))
             delta = +(probability - self._prematch)
         output = AdaptivePrediction(
