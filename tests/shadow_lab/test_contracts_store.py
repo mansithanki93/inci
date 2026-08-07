@@ -266,7 +266,7 @@ class StoreTests(unittest.TestCase):
             ) as store:
                 self.assertTrue(store.append("raw_scores", observation()))
                 self.assertTrue(store.append("raw_scores", observation("obs-2")))
-            self.assertEqual(directories, [root, root / "raw"])
+            self.assertEqual(directories, [root.parent, root, root / "raw"])
 
     def test_directory_fsync_order_persists_new_root_categories_and_stream(self) -> None:
         """Unsynced root/category entries could lose an acknowledged new stream."""
@@ -282,6 +282,62 @@ class StoreTests(unittest.TestCase):
             ) as store:
                 self.assertTrue(store.append("raw_scores", observation()))
             self.assertEqual(directories, [parent, root, root / "raw"])
+
+    def test_reopen_retries_root_parent_fsync_before_append_after_creation_failure(self) -> None:
+        """A visible root without a parent fsync is not a durable state root."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root = parent / "state"
+            initial_calls: list[Path] = []
+
+            def fail_root_parent(candidate: Path) -> None:
+                initial_calls.append(candidate)
+                if candidate == parent:
+                    raise OSError("root parent fsync failed")
+
+            with self.assertRaisesRegex(OSError, "root parent fsync failed"):
+                JsonlStore(root, fsync_directory=fail_root_parent)
+            self.assertTrue(root.is_dir())
+            self.assertEqual(initial_calls, [parent])
+
+            reopened_calls: list[Path] = []
+            writer = _RecordingWriter()
+            with JsonlStore(
+                root,
+                writer_factory=lambda _: writer,
+                fsync_directory=reopened_calls.append,
+            ) as reopened:
+                self.assertTrue(reopened.append("raw_scores", observation()))
+            self.assertEqual(reopened_calls, [parent, root, root / "raw"])
+
+    def test_reopen_retries_category_root_fsync_before_append_after_creation_failure(self) -> None:
+        """Visible categories without a root fsync must not permit acknowledgements."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root = parent / "state"
+            root.mkdir()
+            initial_calls: list[Path] = []
+
+            def fail_category_root(candidate: Path) -> None:
+                initial_calls.append(candidate)
+                if candidate == root:
+                    raise OSError("category root fsync failed")
+
+            with self.assertRaisesRegex(OSError, "category root fsync failed"):
+                JsonlStore(root, fsync_directory=fail_category_root)
+            self.assertTrue((root / "raw").is_dir())
+            self.assertTrue((root / "derived").is_dir())
+            self.assertEqual(initial_calls, [parent, root])
+
+            reopened_calls: list[Path] = []
+            writer = _RecordingWriter()
+            with JsonlStore(
+                root,
+                writer_factory=lambda _: writer,
+                fsync_directory=reopened_calls.append,
+            ) as reopened:
+                self.assertTrue(reopened.append("raw_scores", observation()))
+            self.assertEqual(reopened_calls, [parent, root, root / "raw"])
 
     def test_short_write_poisons_store_until_reopen_recovers_torn_tail(self) -> None:
         """Retrying behind a partial row could acknowledge a corrupt JSONL stream."""
@@ -321,13 +377,13 @@ class StoreTests(unittest.TestCase):
                     store.append("raw_scores", observation())
                 with self.assertRaises(StorePoisonedError):
                     store.append("raw_scores", observation())
-            self.assertEqual(initial_calls, [root, root / "raw"])
+            self.assertEqual(initial_calls, [root.parent, root, root / "raw"])
 
             reopened_calls: list[Path] = []
             with JsonlStore(root, fsync_directory=reopened_calls.append) as reopened:
                 self.assertFalse(reopened.append("raw_scores", observation()))
                 self.assertTrue(reopened.append("raw_scores", observation("obs-2")))
-            self.assertEqual(reopened_calls, [root / "raw"])
+            self.assertEqual(reopened_calls, [root.parent, root, root / "raw"])
             with JsonlStore(root) as verified:
                 self.assertEqual(
                     [item["record_id"] for item in verified.records("raw_scores")],

@@ -91,8 +91,9 @@ class JsonlStore:
         self._records: dict[str, list[dict[str, Any]]] = {}
         self._writers: dict[str, _Writer] = {}
         self._poisoned = False
-        self._ensure_directory(self.root)
-        created_categories = False
+        root_created = self._ensure_directory(self.root)
+        if not root_created:
+            self._fsync_directory(self.root.parent)
         for category in ("raw", "derived"):
             directory = self.root / category
             if directory.exists():
@@ -100,9 +101,7 @@ class JsonlStore:
                     raise StoreError("stream_directory_invalid")
             else:
                 directory.mkdir()
-                created_categories = True
-        if created_categories:
-            self._fsync_directory(self.root)
+        self._fsync_directory(self.root)
         for category in ("raw", "derived"):
             directory = self.root / category
             paths = sorted(directory.glob("*.jsonl"))
@@ -122,11 +121,11 @@ class JsonlStore:
             writer.close()
         self._writers.clear()
 
-    def _ensure_directory(self, directory: Path) -> None:
+    def _ensure_directory(self, directory: Path) -> bool:
         if directory.exists():
             if not directory.is_dir():
                 raise StoreError("store_root_invalid")
-            return
+            return False
         missing: list[Path] = []
         ancestor = directory
         while not ancestor.exists():
@@ -137,6 +136,7 @@ class JsonlStore:
         for created in reversed(missing):
             created.mkdir()
             self._fsync_directory(created.parent)
+        return True
 
     def _poison(self) -> None:
         if self._poisoned:
