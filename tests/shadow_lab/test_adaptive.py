@@ -13,7 +13,7 @@ from inci_shadow_lab.adaptive import (
     bootstrap_adaptive_artifact,
     build_training_rows,
 )
-from inci_shadow_lab.contracts import PlayerSide, Score, Terminal, TerminalStatus, Transition, TransitionKind
+from inci_shadow_lab.contracts import PlayerSide, ProviderObservation, Score, Terminal, TerminalStatus, Transition, TransitionKind
 from inci_shadow_lab.live_tennis import LiveTennisMatch, LiveTennisScore
 from inci_shadow_lab.tennis_transition import classify_transition
 
@@ -28,6 +28,14 @@ def match() -> LiveTennisMatch:
 
 def live(score: Score, seconds: int) -> LiveTennisScore:
     return LiveTennisScore(match(), score, START + timedelta(seconds=seconds), START + timedelta(seconds=seconds))
+
+
+def _other_match(value: LiveTennisScore) -> LiveTennisScore:
+    return LiveTennisScore(LiveTennisMatch("m-2", "atp", "c", "C", "d", "D", 3, "live"), value.score, value.provider_at, value.received_at)
+
+
+def observation(value: LiveTennisScore, raw_digest: str) -> ProviderObservation:
+    return ProviderObservation(f"obs-{raw_digest[0]}", value.match.match_id, value.provider_at, value.received_at, value.score, raw_digest)
 
 
 def score(
@@ -67,7 +75,7 @@ class AdaptiveSessionTests(unittest.TestCase):
         self.assertGreater(prediction.probability_a, Decimal("0.5"))
         self.assertEqual(prediction.feature("recent_server_residual_a"), Decimal("0"))
         self.assertNotEqual(follow_up.feature("recent_server_residual_a"), Decimal("0"))
-        self.assertEqual(prediction.point_weight, Decimal("1"))
+        self.assertGreater(prediction.point_weight, Decimal("1"))
 
     def test_signed_features_swap_symmetrically_and_conservation_is_a_learned_interaction(self) -> None:
         coefficients = [Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER]
@@ -102,7 +110,8 @@ class AdaptiveSessionTests(unittest.TestCase):
         after_break = live(score(games_a=4, games_b=2, points_a="0", points_b="0", server=PlayerSide.A), 30)
         prediction = session.predict(before_break, after_break)
         after_state = session.predict(after_break, live(score(games_a=4, games_b=2, points_a="15", points_b="0", server=PlayerSide.A), 60))
-        tiebreak = session.predict(live(score(games_a=6, games_b=6, points_a="TB:2", points_b="TB:2"), 90), live(score(games_a=6, games_b=6, points_a="TB:3", points_b="TB:2", server=PlayerSide.B), 120))
+        tiebreak_session = AdaptiveSession(artifact(), prematch_probability=Decimal("0.6"), started_at=START)
+        tiebreak = tiebreak_session.predict(live(score(games_a=6, games_b=6, points_a="TB:2", points_b="TB:2"), 90), live(score(games_a=6, games_b=6, points_a="TB:3", points_b="TB:2", server=PlayerSide.B), 120))
 
         self.assertEqual(prediction.feature("break_advantage_a"), Decimal("0"))
         self.assertEqual(prediction.feature("break_point_a"), Decimal("1"))
@@ -125,20 +134,42 @@ class AdaptiveSessionTests(unittest.TestCase):
         self.assertEqual(values[0], values[1])
         self.assertEqual(values[1], values[2])
 
+    def test_rejected_replay_cross_match_and_discontinuity_leave_next_valid_prediction_unchanged(self) -> None:
+        before, current = live(score(), 0), live(score(points_a="40"), 30)
+        next_score = live(score(points_a="40", points_b="30"), 60)
+        clean = AdaptiveSession(artifact(), prematch_probability=Decimal("0.6"), started_at=START)
+        clean.predict(before, current)
+        wanted = clean.predict(current, next_score)
+        guarded = AdaptiveSession(artifact(), prematch_probability=Decimal("0.6"), started_at=START)
+        guarded.predict(before, current)
+        for rejected in ((before, current), (before, next_score), (_other_match(before), _other_match(current))):
+            with self.assertRaises(AdaptiveError):
+                guarded.predict(*rejected)
+        self.assertEqual(guarded.predict(current, next_score), wanted)
+
+    def test_leverage_and_point_surprise_are_prepoint_and_not_match_win_baseline(self) -> None:
+        neutral = AdaptiveSession(artifact(), prematch_probability=Decimal("0.2"), started_at=START).predict(live(score(points_a="15", points_b="15"), 0), live(score(points_a="30", points_b="15"), 30))
+        pressure = AdaptiveSession(artifact(), prematch_probability=Decimal("0.9"), started_at=START).predict(live(score(points_a="40", points_b="30", server=PlayerSide.B), 0), live(score(games_a=4, games_b=2, points_a="0", points_b="0", server=PlayerSide.A), 30))
+        self.assertLess(neutral.point_weight, pressure.point_weight)
+        self.assertEqual(neutral.point_probability_a, pressure.point_probability_a)
+
 
 class AdaptiveTrainingTests(unittest.TestCase):
     def test_training_rows_accept_only_completed_adjacent_ordered_single_artifact_evidence(self) -> None:
         previous = live(score(points_a="30", points_b="15"), 0)
         current = live(score(points_a="40", points_b="15"), 30)
         transition = Transition("transition-1", "m-1", "b" * 64, "c" * 64, START + timedelta(seconds=30), TransitionKind.ADJACENT_A)
+        before_observation, current_observation = observation(previous, "b" * 64), observation(current, "c" * 64)
         terminal = Terminal("terminal-1", "m-1", START + timedelta(hours=1), TerminalStatus.COMPLETED, PlayerSide.A)
         rows = build_training_rows(
             artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START,
-            evidence=((previous, current, transition),), terminal=terminal,
+            evidence=((previous, current, before_observation, current_observation, transition),), terminal=terminal,
         )
 
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0].label, rows[0].point_winner), (1, PlayerSide.A))
+        with self.assertRaises(AdaptiveError):
+            build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, observation(previous, "d" * 64), current_observation, transition),), terminal=terminal)
         bad = Transition("gap", "m-1", "b" * 64, "c" * 64, START + timedelta(seconds=30), TransitionKind.GAP)
         with self.assertRaises(AdaptiveError):
             build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, bad),), terminal=terminal)

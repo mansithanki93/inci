@@ -8,7 +8,7 @@ from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 import re
 
 from .canonical import digest, record_id
-from .contracts import PlayerSide, Terminal, TerminalStatus, Transition, TransitionKind
+from .contracts import PlayerSide, ProviderObservation, Terminal, TerminalStatus, Transition, TransitionKind
 from .live_tennis import LiveTennisScore
 from .math_model import linear_score, sigmoid
 from .tennis_transition import classify_transition
@@ -29,6 +29,10 @@ ADAPTIVE_FEATURE_ORDER = (
     "recent_return_residual_a", "surprise_a", "elapsed_seconds_proxy",
     "points_played_proxy", "long_game_proxy", "consecutive_pressure_proxy",
     "conservation_returning_leader_low_pressure",
+)
+POINT_FEATURE_ORDER = (
+    "server_a", "sets_advantage_a", "games_advantage_a", "points_advantage_a",
+    "break_advantage_a", "recent_server_residual_a", "recent_return_residual_a",
 )
 ARTIFACT_VERSION = "adaptive-artifact-v1"
 NO_EDGE_CLAIM = "NO_EDGE_CLAIM"
@@ -60,14 +64,16 @@ class AdaptiveArtifact:
     source_digests: tuple[str, ...]
     feature_order: tuple[str, ...]
     coefficients: tuple[Decimal, ...]
+    point_coefficients: tuple[Decimal, ...]
     artifact_digest: str
 
     @classmethod
-    def create(cls, *, cutoff: datetime, source_digests: tuple[str, ...], coefficients: tuple[Decimal, ...], training_kind: str = "trained") -> "AdaptiveArtifact":
+    def create(cls, *, cutoff: datetime, source_digests: tuple[str, ...], coefficients: tuple[Decimal, ...], point_coefficients: tuple[Decimal, ...] | None = None, training_kind: str = "trained") -> "AdaptiveArtifact":
         values = dict(
             artifact_version=ARTIFACT_VERSION, training_kind=training_kind, claim_status=NO_EDGE_CLAIM,
             edge_claim=False, cutoff=_utc(cutoff, "cutoff"), source_digests=source_digests,
             feature_order=ADAPTIVE_FEATURE_ORDER, coefficients=coefficients,
+            point_coefficients=tuple(_ZERO for _ in POINT_FEATURE_ORDER) if point_coefficients is None else point_coefficients,
         )
         return cls(artifact_digest=digest("adaptive_artifact", values), **values)
 
@@ -77,15 +83,17 @@ class AdaptiveArtifact:
         object.__setattr__(self, "cutoff", _utc(self.cutoff, "cutoff"))
         if type(self.source_digests) is not tuple or any(type(item) is not str or _DIGEST.fullmatch(item) is None for item in self.source_digests):
             raise AdaptiveError("source_digests_invalid")
-        if self.feature_order != ADAPTIVE_FEATURE_ORDER or type(self.coefficients) is not tuple or len(self.coefficients) != len(self.feature_order):
+        if self.feature_order != ADAPTIVE_FEATURE_ORDER or type(self.coefficients) is not tuple or type(self.point_coefficients) is not tuple or len(self.coefficients) != len(self.feature_order) or len(self.point_coefficients) != len(POINT_FEATURE_ORDER):
             raise AdaptiveError("feature_schema_invalid")
         for index, value in enumerate(self.coefficients):
             _decimal(value, f"coefficient_{index}")
+        for index, value in enumerate(self.point_coefficients):
+            _decimal(value, f"point_coefficient_{index}")
         payload = {
             "artifact_version": self.artifact_version, "training_kind": self.training_kind,
             "claim_status": self.claim_status, "edge_claim": self.edge_claim, "cutoff": self.cutoff,
             "source_digests": self.source_digests, "feature_order": self.feature_order,
-            "coefficients": self.coefficients,
+            "coefficients": self.coefficients, "point_coefficients": self.point_coefficients,
         }
         if _DIGEST.fullmatch(self.artifact_digest or "") is None or digest("adaptive_artifact", payload) != self.artifact_digest:
             raise AdaptiveError("artifact_digest_invalid")
@@ -101,6 +109,9 @@ class AdaptivePrediction:
     probability_a: Decimal
     delta: Decimal
     point_weight: Decimal
+    point_probability_a: Decimal
+    match_id: str
+    prematch_probability: Decimal
     point_winner: PlayerSide
     features: tuple[tuple[str, Decimal], ...]
 
@@ -116,12 +127,14 @@ class AdaptiveTrainingRow:
     features: tuple[Decimal, ...]
     label: int
     point_winner: PlayerSide
+    point_weight: Decimal
+    point_probability_a: Decimal
 
 
 class AdaptiveSession:
     """A match-local mutable accumulator with a pinned immutable artifact."""
 
-    __slots__ = ("_artifact", "_break_a", "_consecutive_pressure", "_elapsed", "_last_probability", "_points", "_prematch", "_recent_return", "_recent_server", "_started")
+    __slots__ = ("_artifact", "_break_a", "_consecutive_pressure", "_elapsed", "_last_probability", "_last_snapshot", "_match_id", "_points", "_prematch", "_recent_return", "_recent_server", "_started")
 
     def __init__(self, artifact: AdaptiveArtifact, *, prematch_probability: Decimal, started_at: datetime) -> None:
         if type(artifact) is not AdaptiveArtifact:
@@ -140,6 +153,8 @@ class AdaptiveSession:
         self._points = 0
         self._elapsed = _ZERO
         self._last_probability = self._prematch
+        self._match_id: str | None = None
+        self._last_snapshot: LiveTennisScore | None = None
 
     def require_artifact(self, artifact: AdaptiveArtifact) -> None:
         if type(artifact) is not AdaptiveArtifact or artifact.artifact_digest != self._artifact.artifact_digest:
@@ -151,19 +166,23 @@ class AdaptiveSession:
             raise AdaptiveError("transition_not_adjacent")
         if previous.received_at < self._started or current.received_at <= previous.received_at:
             raise AdaptiveError("transition_time_invalid")
+        if self._match_id is not None and (previous.match.match_id != self._match_id or current.match.match_id != self._match_id or previous != self._last_snapshot):
+            raise AdaptiveError("session_chain_invalid")
         features = self._features(previous, current, classification.point_winner)
         with localcontext() as context:
             context.prec = _CONTEXT_PRECISION
             context.rounding = ROUND_HALF_EVEN
             baseline = (self._prematch / (_ONE - self._prematch)).ln()
+            point_probability = _point_expectation(self._artifact, features)
             probability = sigmoid(+(baseline + linear_score(self._artifact.coefficients, tuple(features[name] for name in ADAPTIVE_FEATURE_ORDER))))
             delta = +(probability - self._prematch)
         output = AdaptivePrediction(
-            prediction_id=record_id("adaptive_prediction", {"artifact_digest": self._artifact.artifact_digest, "match_id": previous.match.match_id, "previous": previous, "current": current, "features": tuple(features.items())}),
-            probability_a=probability, delta=delta, point_weight=_ONE, point_winner=classification.point_winner,
+            prediction_id=record_id("adaptive_prediction", {"artifact_digest": self._artifact.artifact_digest, "match_id": previous.match.match_id, "previous": previous, "current": current, "features": tuple(features.items()), "prematch": self._prematch, "point_probability": point_probability, "points": self._points, "break": self._break_a}),
+            probability_a=probability, delta=delta, point_weight=_weight(features, self._prematch), point_probability_a=point_probability, match_id=previous.match.match_id, prematch_probability=self._prematch, point_winner=classification.point_winner,
             features=tuple(features.items()),
         )
-        self._update_after(previous, current, classification.point_winner, probability, features)
+        self._update_after(previous, current, classification.point_winner, point_probability, features)
+        self._match_id, self._last_snapshot = previous.match.match_id, current
         return output
 
     def mirrored_prediction(self, previous: LiveTennisScore, current: LiveTennisScore) -> AdaptivePrediction:
@@ -176,6 +195,8 @@ class AdaptiveSession:
         mirror._points = self._points
         mirror._elapsed = self._elapsed
         mirror._last_probability = _ONE - self._last_probability
+        mirror._match_id = previous.match.match_id
+        mirror._last_snapshot = _swap_live(previous)
         return mirror.predict(_swap_live(previous), _swap_live(current))
 
     def _features(self, previous: LiveTennisScore, current: LiveTennisScore, winner: PlayerSide) -> dict[str, Decimal]:
@@ -183,15 +204,17 @@ class AdaptiveSession:
         elapsed = Decimal(str((current.received_at - self._started).total_seconds()))
         pressure = _pressure(score)
         points_a, points_b = _point_values(score)
-        deciding = Decimal("1") if score.sets_a == score.sets_b == 1 else _ZERO
+        orientation = _ONE if winner is PlayerSide.A else -_ONE
+        deciding = orientation if score.sets_a == score.sets_b == 1 else _ZERO
         leader_a = score.games_a > score.games_b or (score.games_a == score.games_b and score.sets_a > score.sets_b)
         leader_b = score.games_b > score.games_a or (score.games_a == score.games_b and score.sets_b > score.sets_a)
         returning_leader = (leader_a and score.server is PlayerSide.B) or (leader_b and score.server is PlayerSide.A)
         conservation = _ZERO
         if deciding and self._break_a != _ZERO and returning_leader and not pressure["any"]:
-            conservation = _ONE if leader_a else -_ONE
+            if (leader_a and self._break_a > _ZERO) or (leader_b and self._break_a < _ZERO):
+                conservation = _ONE if leader_a else -_ONE
         return {
-            "point_winner_a": _ONE if winner is PlayerSide.A else -_ONE,
+            "point_winner_a": orientation,
             "server_a": _ONE if score.server is PlayerSide.A else -_ONE,
             "sets_advantage_a": Decimal(score.sets_a - score.sets_b),
             "games_advantage_a": Decimal(score.games_a - score.games_b),
@@ -199,18 +222,18 @@ class AdaptiveSession:
             "break_advantage_a": self._break_a,
             "deciding_set": deciding,
             "break_point_a": pressure["break_a"], "game_point_a": pressure["game_a"],
-            "tiebreak": pressure["tiebreak"], "late_set_a": Decimal((score.games_a >= 4) - (score.games_b >= 4)),
+            "tiebreak": orientation * pressure["tiebreak"], "late_set_a": Decimal((score.games_a >= 4) - (score.games_b >= 4)),
             "recent_server_residual_a": self._recent_server, "recent_return_residual_a": self._recent_return,
-            "surprise_a": (_ONE if winner is PlayerSide.A else _ZERO) - self._last_probability,
-            "elapsed_seconds_proxy": elapsed, "points_played_proxy": Decimal(self._points),
-            "long_game_proxy": _ONE if points_a + points_b >= 5 else _ZERO,
-            "consecutive_pressure_proxy": Decimal(self._consecutive_pressure),
+            "surprise_a": (_ONE if winner is PlayerSide.A else _ZERO) - _HALF,
+            "elapsed_seconds_proxy": orientation * elapsed, "points_played_proxy": orientation * Decimal(self._points),
+            "long_game_proxy": orientation if points_a + points_b >= 5 else _ZERO,
+            "consecutive_pressure_proxy": orientation * Decimal(self._consecutive_pressure),
             "conservation_returning_leader_low_pressure": conservation,
         }
 
-    def _update_after(self, previous: LiveTennisScore, current: LiveTennisScore, winner: PlayerSide, probability: Decimal, features: dict[str, Decimal]) -> None:
+    def _update_after(self, previous: LiveTennisScore, current: LiveTennisScore, winner: PlayerSide, point_probability: Decimal, features: dict[str, Decimal]) -> None:
         outcome = _ONE if winner is PlayerSide.A else _ZERO
-        residual = outcome - self._last_probability
+        residual = outcome - point_probability
         if previous.score.server is PlayerSide.A:
             self._recent_server += residual
         else:
@@ -227,7 +250,7 @@ class AdaptiveSession:
                 self._break_a += _ONE if game_winner is PlayerSide.A else -_ONE
         self._points += 1
         self._elapsed = features["elapsed_seconds_proxy"]
-        self._last_probability = probability
+        self._last_probability = point_probability
 
 
 def _point_values(score: object) -> tuple[int, int]:
@@ -249,6 +272,18 @@ def _pressure(score: object) -> dict[str, object]:
     return {"break_a": break_a, "game_a": game_a, "tiebreak": _ZERO, "any": break_a != _ZERO or game_a != _ZERO}
 
 
+def _point_expectation(artifact: AdaptiveArtifact, features: dict[str, Decimal]) -> Decimal:
+    """Frozen pre-point Bernoulli model; outcome/surprise terms are excluded."""
+    pre_point = tuple(features[name] for name in POINT_FEATURE_ORDER)
+    return sigmoid(linear_score(artifact.point_coefficients, pre_point))
+
+
+def _weight(features: dict[str, Decimal], prematch: Decimal = _HALF) -> Decimal:
+    pressure = abs(features["break_point_a"]) + abs(features["game_point_a"]) + abs(features["tiebreak"])
+    uncertainty = _ONE - abs(prematch - _HALF) * Decimal("2")
+    return _ONE + pressure * Decimal("0.5") + uncertainty * Decimal("0.1")
+
+
 def _swap_score(value: object):
     score = value
     from .contracts import Score
@@ -260,14 +295,28 @@ def _swap_live(value: LiveTennisScore) -> LiveTennisScore:
     return LiveTennisScore(LiveTennisMatch(value.match.match_id, value.match.tour, value.match.player_b_id, value.match.player_b_name, value.match.player_a_id, value.match.player_a_name, value.match.best_of, value.match.status), _swap_score(value.score), value.provider_at, value.received_at)
 
 
-def build_training_rows(*, artifact: AdaptiveArtifact, prematch_probability: Decimal, started_at: datetime, evidence: tuple[tuple[LiveTennisScore, LiveTennisScore, Transition], ...], terminal: Terminal) -> tuple[AdaptiveTrainingRow, ...]:
+def build_training_rows(*, artifact: AdaptiveArtifact, prematch_probability: Decimal, started_at: datetime, evidence: tuple[tuple[object, ...], ...], terminal: Terminal) -> tuple[AdaptiveTrainingRow, ...]:
     if type(terminal) is not Terminal or terminal.status is not TerminalStatus.COMPLETED or terminal.result is None or type(evidence) is not tuple or not evidence:
         raise AdaptiveError("training_evidence_invalid")
     session = AdaptiveSession(artifact, prematch_probability=prematch_probability, started_at=started_at)
     rows: list[AdaptiveTrainingRow] = []
     previous_at: datetime | None = None
     transition_ids: set[str] = set()
-    for before, after, transition in evidence:
+    for item in evidence:
+        if type(item) is not tuple or len(item) != 5:
+            raise AdaptiveError("training_observations_required")
+        before, after, before_observation, after_observation, transition = item
+        if (
+            not isinstance(before, LiveTennisScore) or not isinstance(after, LiveTennisScore)
+            or not isinstance(before_observation, ProviderObservation) or not isinstance(after_observation, ProviderObservation)
+            or before_observation.match_id != before.match.match_id or after_observation.match_id != after.match.match_id
+            or before_observation.score != before.score or after_observation.score != after.score
+            or before_observation.received_at != before.received_at or after_observation.received_at != after.received_at
+            or not isinstance(transition, Transition)
+            or transition.previous_observation_digest != before_observation.raw_digest
+            or transition.current_observation_digest != after_observation.raw_digest
+        ):
+            raise AdaptiveError("training_observation_provenance_invalid")
         classification = classify_transition(before, after)
         if (
             type(transition) is not Transition
@@ -281,7 +330,7 @@ def build_training_rows(*, artifact: AdaptiveArtifact, prematch_probability: Dec
         ):
             raise AdaptiveError("training_transition_invalid")
         prediction = session.predict(before, after)
-        rows.append(AdaptiveTrainingRow(terminal.match_id, artifact.artifact_digest, transition.record_id, tuple(value for _, value in prediction.features), 1 if terminal.result is PlayerSide.A else 0, prediction.point_winner))
+        rows.append(AdaptiveTrainingRow(terminal.match_id, artifact.artifact_digest, transition.record_id, tuple(value for _, value in prediction.features), 1 if terminal.result is PlayerSide.A else 0, prediction.point_winner, prediction.point_weight, prediction.point_probability_a))
         previous_at = after.received_at
         transition_ids.add(transition.record_id)
     return tuple(rows)
