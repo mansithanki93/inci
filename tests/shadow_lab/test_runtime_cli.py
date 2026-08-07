@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from inci_shadow_lab.adaptive import bootstrap_adaptive_artifact
-from inci_shadow_lab.contracts import Binding, BookLevel, PlayerSide, Score, Terminal, TerminalStatus
+from inci_shadow_lab.contracts import Binding, BookLevel, PlayerSide, Score
 from inci_shadow_lab.kalshi_public import KalshiMarket, KalshiSettlement, SettlementState
 from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
 from inci_shadow_lab.live_tennis import LiveTennisMatch, LiveTennisScore
@@ -55,6 +55,38 @@ def books(seconds: int):
         )
         for ticker, digest in (("a-yes", "b"), ("b-yes", "c"))
     )
+
+
+def completed_match_payload(*, winner: int = 1) -> dict[str, object]:
+    return {
+        "id": "match-1",
+        "tournament": "Synthetic Open",
+        "tour": "atp",
+        "tournament_id": "synthetic-open-atp",
+        "surface": "hard",
+        "indoor": False,
+        "format": "BO3",
+        "round": "Quarterfinal",
+        "round_code": "QF",
+        "status": "completed",
+        "event_status": None,
+        "is_doubles": False,
+        "scheduled_time": "2026-08-07T11:59:00Z",
+        "players": {
+            "p1": {"id": "a", "name": "A"},
+            "p2": {"id": "b", "name": "B"},
+        },
+        "score": {
+            "sets": [2, 0] if winner == 1 else [0, 2],
+            "games": [[6, 6], [4, 3]] if winner == 1 else [[4, 3], [6, 6]],
+            "points": [None, None],
+            "server": None,
+            "is_tiebreak": False,
+            "timestamp": "2026-08-07T12:06:30Z",
+        },
+        "winner": winner,
+        "withdrew": None,
+    }
 
 
 class RuntimeCollectionTests(unittest.TestCase):
@@ -208,9 +240,16 @@ class RuntimeCollectionTests(unittest.TestCase):
             self.assertEqual(len(labels), 9)
             market = KalshiMarket("market-a", "a-yes", "event-1", "finalized", START + timedelta(seconds=400), KalshiSettlement(SettlementState.FINALIZED, Decimal("1"), START + timedelta(seconds=390)), "d" * 64)
             market_b = KalshiMarket("market-b", "b-yes", "event-1", "finalized", START + timedelta(seconds=400), KalshiSettlement(SettlementState.FINALIZED, Decimal("0"), START + timedelta(seconds=390)), "e" * 64)
-            settlement = runtime.reconcile_settlement(markets=(market, market_b), terminal=Terminal("terminal-1", "match-1", START + timedelta(seconds=400), TerminalStatus.COMPLETED, PlayerSide.A))
+            settlement = runtime.reconcile_settlement(
+                markets=(market, market_b), terminal_payload=completed_match_payload(),
+                terminal_received_at=START + timedelta(seconds=400),
+            )
             self.assertEqual(len(settlement), 3)
             self.assertEqual(len(tuple(runtime.store.records("derived_settlement_labels"))), 3)
+            source = next(runtime.store.records("raw_terminal_evidence"))
+            terminal = next(runtime.store.records("derived_terminals"))
+            self.assertEqual(source["evidence"]["terminal_record_id"], terminal["record_id"])
+            self.assertEqual(source["raw_payload"], completed_match_payload())
 
     def test_contradictory_sibling_settlements_remain_unresolved(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -222,8 +261,25 @@ class RuntimeCollectionTests(unittest.TestCase):
                 KalshiMarket("market-a", "a-yes", "event-1", "finalized", START + timedelta(seconds=400), KalshiSettlement(SettlementState.FINALIZED, Decimal("1"), START + timedelta(seconds=390)), "d" * 64),
                 KalshiMarket("market-b", "b-yes", "event-1", "finalized", START + timedelta(seconds=400), KalshiSettlement(SettlementState.FINALIZED, Decimal("1"), START + timedelta(seconds=390)), "e" * 64),
             )
-            labels = runtime.reconcile_settlement(markets=markets, terminal=Terminal("terminal-1", "match-1", START + timedelta(seconds=400), TerminalStatus.COMPLETED, PlayerSide.A))
+            labels = runtime.reconcile_settlement(
+                markets=markets, terminal_payload=completed_match_payload(),
+                terminal_received_at=START + timedelta(seconds=400),
+            )
             self.assertEqual(tuple(label.status.value for label in labels), ("unresolved", "unresolved", "available"))
+
+    def test_settlement_refuses_caller_authored_terminal(self) -> None:
+        """The paper labels must derive the winner from captured provider evidence."""
+        from inci_shadow_lab.contracts import Terminal, TerminalStatus
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = self.make_runtime(Path(directory))
+            runtime.start(match())
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            with self.assertRaises(TypeError):
+                runtime.reconcile_settlement(
+                    markets=(),
+                    terminal=Terminal("forged", "match-1", START + timedelta(seconds=400), TerminalStatus.COMPLETED, PlayerSide.A),  # type: ignore[call-arg]
+                )
 
     def test_binding_mismatch_is_rejected_before_manifest(self) -> None:
         from inci_shadow_lab.runtime import RuntimeError, validate_binding

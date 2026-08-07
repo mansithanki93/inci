@@ -18,6 +18,7 @@ from .paper_broker import PaperBroker, PaperOpportunity
 from .prematch import PrematchArtifact, _artifact_payload, predict_prematch
 from .store import JsonlStore
 from .tennis_transition import classify_transition
+from .terminal_evidence import derive_terminal_evidence
 from .training import TradeValueArtifact
 
 
@@ -72,7 +73,7 @@ class ShadowRuntime:
 
     __slots__ = (
         "_adaptive_artifact", "_binding", "_broker", "_clock", "_horizon_labeler",
-        "_last", "_last_opportunity", "_manifest", "_opportunities", "_prematch_artifact", "_prematch_probability",
+        "_last", "_last_opportunity", "_manifest", "_match", "_opportunities", "_prematch_artifact", "_prematch_probability",
         "_sessions", "_settlement_labeler", "_sleep", "store",
         "_trade_value_artifact", "_poisoned",
     )
@@ -115,6 +116,7 @@ class ShadowRuntime:
         self._last: dict[str, tuple[LiveTennisScore, ProviderObservation]] = {}
         self._sessions: dict[str, AdaptiveSession] = {}
         self._manifest: MatchManifest | None = None
+        self._match: LiveTennisMatch | None = None
         self._prematch_probability: Decimal | None = None
         self._last_opportunity: PaperOpportunity | None = None
         self._opportunities: dict[str, PaperOpportunity] = {}
@@ -164,6 +166,7 @@ class ShadowRuntime:
         if self._manifest is None:
             restored = self._restore(match, prematch_probability)
             if restored is not None:
+                self._match = match
                 return restored
         collector_started_at = _utc(self._clock(), "clock")
         started_at = match.scheduled_at
@@ -182,6 +185,7 @@ class ShadowRuntime:
         self._persist_artifacts()
         self.store.append("derived_match_manifests", manifest)
         self._manifest = manifest
+        self._match = match
         self._prematch_probability = prematch_probability
         return manifest
 
@@ -304,28 +308,56 @@ class ShadowRuntime:
             raise
         return labels
 
-    def reconcile_settlement(self, *, markets: tuple[KalshiMarket, ...], terminal: Terminal | None = None) -> tuple[Any, ...]:
+    def reconcile_settlement(
+        self,
+        *,
+        markets: tuple[KalshiMarket, ...],
+        terminal_payload: object,
+        terminal_received_at: datetime,
+    ) -> tuple[Any, ...]:
+        """Reconcile only from provider-proven terminal evidence and sibling markets."""
         if not self._opportunities:
             raise RuntimeError("opportunity_missing")
-        self._persist_raw_markets(markets)
-        if terminal is not None:
-            if type(terminal) is not Terminal or terminal.match_id != self._binding.match_id:
-                raise RuntimeError("terminal_invalid")
+        if self._match is None:
+            raise RuntimeError("match_not_started")
+        try:
+            derivation = derive_terminal_evidence(
+                self._match, terminal_payload, received_at=terminal_received_at,
+            )
+        except ValueError as error:
+            raise RuntimeError("terminal_evidence_invalid") from error
+        terminal = derivation.terminal
+        raw_persisted = False
+        try:
+            self._persist_raw_markets(markets)
+            raw_persisted = bool(markets)
+            self.store.append(
+                "raw_terminal_evidence",
+                {
+                    "record_id": derivation.evidence.record_id,
+                    "match": self._match,
+                    "evidence": derivation.evidence,
+                    "raw_payload": terminal_payload,
+                },
+            )
+            raw_persisted = True
+        except Exception:
+            if raw_persisted:
+                self._poisoned = True
+            raise
         admissible_markets = markets if self._settlement_pair_is_authoritative(markets, terminal) else ()
         labels = tuple(label for opportunity in self._opportunities.values() for label in self._settlement_labeler.reconcile(actions=opportunity.actions, fills=opportunity.fills, markets=admissible_markets))
         intent = self._reconciliation_intent("settlement", labels, (), admissible_markets, terminal)
         try:
             self.store.append("derived_reconciliation_intents", intent)
-            if terminal is not None:
-                self.store.append("derived_terminals", terminal)
+            self.store.append("derived_terminals", terminal)
             for label in labels:
                 self.store.append("derived_settlement_labels", label)
             self._complete_reconciliation(intent)
         except Exception:
             self._poisoned = True
             raise
-        if terminal is not None:
-            self._manifest = None
+        self._manifest = None
         return labels
 
     def _settlement_pair_is_authoritative(self, markets: tuple[KalshiMarket, ...], terminal: Terminal | None) -> bool:

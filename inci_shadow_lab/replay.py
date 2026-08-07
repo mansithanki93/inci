@@ -16,6 +16,7 @@ from .live_tennis import LiveTennisMatch, LiveTennisScore
 from .prematch import PlayerRating, PrematchArtifact, PrematchHyperparameters, TourModel, predict_prematch
 from .store import JsonlStore
 from .tennis_transition import classify_transition
+from .terminal_evidence import derive_terminal_evidence
 from fees import fee_usd
 from .paper_broker import PaperBroker
 
@@ -61,6 +62,7 @@ class ReplayVerifier:
             completions = tuple(store.records("derived_reconciliation_completions"))
             manifests = tuple(store.records("derived_match_manifests"))
             decision_contexts = tuple(store.records("derived_decision_contexts"))
+            terminal_sources = tuple(store.records("raw_terminal_evidence"))
         raw_digests = {item["observation"]["raw_digest"] for item in raw}
         snapshots = {item["observation"]["raw_digest"]: self._snapshot(item) for item in raw}
         action_ids = {item["record_id"] for item in actions}
@@ -81,7 +83,7 @@ class ReplayVerifier:
         books_by_id = {item["record_id"]: item for item in books}
         self._recompute_opportunities(transitions, actions, fills, books, bindings, configs, broker_runs)
         self._recompute_labels(actions, fills, books, markets, horizon, settlement, terminals, intents, completions, configs)
-        self._verify_terminals(terminals, raw)
+        self._verify_terminals(terminals, raw, terminal_sources)
         seen_fill_actions: set[str] = set()
         for item in fills:
             if item["action_id"] in seen_fill_actions:
@@ -354,7 +356,7 @@ class ReplayVerifier:
         if set(actual["horizon"]) != expected_ids["horizon"] or set(actual["settlement"]) != expected_ids["settlement"]:
             raise ReplayError("unbound_or_missing_labels")
 
-    def _verify_terminals(self, terminals, raw) -> None:
+    def _verify_terminals(self, terminals, raw, terminal_sources) -> None:
         latest_by_match: dict[str, datetime] = {}
         for item in raw:
             try:
@@ -365,6 +367,34 @@ class ReplayVerifier:
             if type(match_id) is not str:
                 raise ReplayError("raw_snapshot_invalid")
             latest_by_match[match_id] = max(received_at, latest_by_match.get(match_id, received_at))
+        derived_by_id: dict[str, dict[str, object]] = {}
+        for source in terminal_sources:
+            try:
+                match_row = source["match"]
+                evidence_row = source["evidence"]
+                match = LiveTennisMatch(
+                    match_row["match_id"], match_row["tour"], match_row["player_a_id"], match_row["player_a_name"],
+                    match_row["player_b_id"], match_row["player_b_name"], match_row["best_of"], match_row["status"],
+                    match_row["surface"], self._timestamp(match_row["scheduled_at"]),
+                )
+                derivation = derive_terminal_evidence(
+                    match, source["raw_payload"], received_at=self._timestamp(evidence_row["received_at"]),
+                )
+                expected_source = to_primitive({
+                    "record_id": derivation.evidence.record_id,
+                    "match": match,
+                    "evidence": derivation.evidence,
+                    "raw_payload": source["raw_payload"],
+                })
+                expected_terminal = to_primitive(derivation.terminal)
+            except (KeyError, TypeError, ValueError) as error:
+                raise ReplayError("terminal_source_invalid") from error
+            if source != expected_source or not isinstance(expected_terminal, dict):
+                raise ReplayError("terminal_source_recomputation_mismatch")
+            if expected_terminal["record_id"] in derived_by_id:
+                raise ReplayError("terminal_source_duplicate")
+            derived_by_id[expected_terminal["record_id"]] = expected_terminal
+        actual_by_id: dict[str, dict[str, object]] = {}
         for row in terminals:
             try:
                 terminal = Terminal(row["record_id"], row["match_id"], self._timestamp(row["ended_at"]), TerminalStatus(row["status"]), None if row["result"] is None else PlayerSide(row["result"]))
@@ -372,6 +402,11 @@ class ReplayVerifier:
                 raise ReplayError("terminal_invalid") from error
             if terminal.ended_at < latest_by_match.get(terminal.match_id, terminal.ended_at):
                 raise ReplayError("terminal_before_evidence")
+            if terminal.record_id in actual_by_id:
+                raise ReplayError("terminal_duplicate")
+            actual_by_id[terminal.record_id] = row
+        if actual_by_id != derived_by_id:
+            raise ReplayError("terminal_source_link_mismatch")
 
     @staticmethod
     def _snapshot(row: dict[str, object]) -> LiveTennisScore:

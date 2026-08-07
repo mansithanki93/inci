@@ -154,7 +154,7 @@ class SyntheticEndToEndTests(unittest.TestCase):
         from inci_shadow_lab.paper_broker import PaperBroker
         from inci_shadow_lab.replay import ReplayVerifier
         from inci_shadow_lab.runtime import ShadowRuntime
-        from inci_shadow_lab.contracts import PlayerSide, Terminal, TerminalStatus
+        from tests.shadow_lab.test_runtime_cli import completed_match_payload
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -168,7 +168,10 @@ class SyntheticEndToEndTests(unittest.TestCase):
                 KalshiMarket("market-a", "a-yes", "event-1", "finalized", snapshot("0", 400).received_at, KalshiSettlement(SettlementState.FINALIZED, Decimal("1"), snapshot("0", 390).received_at), "d" * 64),
                 KalshiMarket("market-b", "b-yes", "event-1", "finalized", snapshot("0", 400).received_at, KalshiSettlement(SettlementState.FINALIZED, Decimal("0"), snapshot("0", 390).received_at), "e" * 64),
             )
-            runtime.reconcile_settlement(markets=markets, terminal=Terminal("terminal-1", "match-1", snapshot("0", 400).received_at, TerminalStatus.COMPLETED, PlayerSide.A))
+            runtime.reconcile_settlement(
+                markets=markets, terminal_payload=completed_match_payload(),
+                terminal_received_at=snapshot("0", 400).received_at,
+            )
             runtime.store.close()
             ReplayVerifier(root).verify()
 
