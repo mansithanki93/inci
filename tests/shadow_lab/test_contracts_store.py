@@ -17,7 +17,11 @@ from inci_shadow_lab.contracts import (
     ProviderObservation,
     Score,
 )
-from inci_shadow_lab.store import ConflictingRecordError, JsonlStore
+from inci_shadow_lab.store import (
+    ConflictingRecordError,
+    JsonlStore,
+    StorePoisonedError,
+)
 
 
 UTC = timezone.utc
@@ -140,6 +144,24 @@ class _RecordingWriter:
         pass
 
 
+class _ShortFileWriter:
+    def __init__(self, path: Path, count: int) -> None:
+        self._file = path.open("ab")
+        self._count = count
+
+    def write(self, data: bytes) -> int:
+        return self._file.write(data[:self._count])
+
+    def flush(self) -> None:
+        self._file.flush()
+
+    def fsync(self) -> None:
+        __import__("os").fsync(self._file.fileno())
+
+    def close(self) -> None:
+        self._file.close()
+
+
 class StoreTests(unittest.TestCase):
     def test_duplicate_id_is_idempotent_but_conflicts_are_rejected(self) -> None:
         """An ID-only duplicate check could silently replace replay evidence."""
@@ -235,7 +257,8 @@ class StoreTests(unittest.TestCase):
         writer = _RecordingWriter()
         directories: list[Path] = []
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory) / "state"
+            root.mkdir()
             with JsonlStore(
                 root,
                 writer_factory=lambda _: writer,
@@ -243,7 +266,73 @@ class StoreTests(unittest.TestCase):
             ) as store:
                 self.assertTrue(store.append("raw_scores", observation()))
                 self.assertTrue(store.append("raw_scores", observation("obs-2")))
-            self.assertEqual(directories, [root / "raw"])
+            self.assertEqual(directories, [root, root / "raw"])
+
+    def test_directory_fsync_order_persists_new_root_categories_and_stream(self) -> None:
+        """Unsynced root/category entries could lose an acknowledged new stream."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root = parent / "state"
+            directories: list[Path] = []
+            writer = _RecordingWriter()
+            with JsonlStore(
+                root,
+                writer_factory=lambda _: writer,
+                fsync_directory=directories.append,
+            ) as store:
+                self.assertTrue(store.append("raw_scores", observation()))
+            self.assertEqual(directories, [parent, root, root / "raw"])
+
+    def test_short_write_poisons_store_until_reopen_recovers_torn_tail(self) -> None:
+        """Retrying behind a partial row could acknowledge a corrupt JSONL stream."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with JsonlStore(
+                root,
+                writer_factory=lambda path: _ShortFileWriter(path, 5),
+            ) as store:
+                with self.assertRaises(OSError):
+                    store.append("raw_scores", observation())
+                with self.assertRaises(StorePoisonedError):
+                    store.append("raw_scores", observation())
+            with JsonlStore(root) as reopened:
+                self.assertEqual(list(reopened.records("raw_scores")), [])
+                self.assertTrue(reopened.append("raw_scores", observation()))
+            with JsonlStore(root) as verified:
+                self.assertEqual(
+                    [item["record_id"] for item in verified.records("raw_scores")],
+                    ["obs-1"],
+                )
+
+    def test_directory_fsync_failure_poisons_store_until_reopen_makes_entry_durable(self) -> None:
+        """Retrying after an entry-sync failure must not bypass the pending fsync."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "state"
+            root.mkdir()
+            initial_calls: list[Path] = []
+
+            def fail_stream_directory(candidate: Path) -> None:
+                initial_calls.append(candidate)
+                if candidate == root / "raw":
+                    raise OSError("directory fsync failed")
+
+            with JsonlStore(root, fsync_directory=fail_stream_directory) as store:
+                with self.assertRaisesRegex(OSError, "directory fsync failed"):
+                    store.append("raw_scores", observation())
+                with self.assertRaises(StorePoisonedError):
+                    store.append("raw_scores", observation())
+            self.assertEqual(initial_calls, [root, root / "raw"])
+
+            reopened_calls: list[Path] = []
+            with JsonlStore(root, fsync_directory=reopened_calls.append) as reopened:
+                self.assertFalse(reopened.append("raw_scores", observation()))
+                self.assertTrue(reopened.append("raw_scores", observation("obs-2")))
+            self.assertEqual(reopened_calls, [root / "raw"])
+            with JsonlStore(root) as verified:
+                self.assertEqual(
+                    [item["record_id"] for item in verified.records("raw_scores")],
+                    ["obs-1", "obs-2"],
+                )
 
     def test_records_returns_defensive_deep_copies(self) -> None:
         """Exposed nested records could diverge in-memory replay inputs from disk."""

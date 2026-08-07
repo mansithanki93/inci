@@ -24,6 +24,10 @@ class StreamCorruptionError(StoreError):
     """A complete stream row is malformed, noncanonical, or digest-invalid."""
 
 
+class StorePoisonedError(StoreError):
+    """An I/O failure requires reopening before this store can be used again."""
+
+
 class _Writer(Protocol):
     def write(self, data: bytes) -> int: ...
     def flush(self) -> None: ...
@@ -86,12 +90,26 @@ class JsonlStore:
         self._index: dict[str, dict[str, str]] = {}
         self._records: dict[str, list[dict[str, Any]]] = {}
         self._writers: dict[str, _Writer] = {}
-        self.root.mkdir(parents=True, exist_ok=True)
+        self._poisoned = False
+        self._ensure_directory(self.root)
+        created_categories = False
         for category in ("raw", "derived"):
             directory = self.root / category
-            directory.mkdir(exist_ok=True)
-            for path in sorted(directory.glob("*.jsonl")):
+            if directory.exists():
+                if not directory.is_dir():
+                    raise StoreError("stream_directory_invalid")
+            else:
+                directory.mkdir()
+                created_categories = True
+        if created_categories:
+            self._fsync_directory(self.root)
+        for category in ("raw", "derived"):
+            directory = self.root / category
+            paths = sorted(directory.glob("*.jsonl"))
+            for path in paths:
                 self._load(path, category)
+            if paths:
+                self._fsync_directory(directory)
 
     def __enter__(self) -> JsonlStore:
         return self
@@ -103,6 +121,34 @@ class JsonlStore:
         for writer in self._writers.values():
             writer.close()
         self._writers.clear()
+
+    def _ensure_directory(self, directory: Path) -> None:
+        if directory.exists():
+            if not directory.is_dir():
+                raise StoreError("store_root_invalid")
+            return
+        missing: list[Path] = []
+        ancestor = directory
+        while not ancestor.exists():
+            missing.append(ancestor)
+            ancestor = ancestor.parent
+        if not ancestor.is_dir():
+            raise StoreError("store_ancestor_invalid")
+        for created in reversed(missing):
+            created.mkdir()
+            self._fsync_directory(created.parent)
+
+    def _poison(self) -> None:
+        if self._poisoned:
+            return
+        self._poisoned = True
+        writers = tuple(self._writers.values())
+        self._writers.clear()
+        for writer in writers:
+            try:
+                writer.close()
+            except OSError:
+                pass
 
     @staticmethod
     def _category(stream: str) -> str:
@@ -166,6 +212,8 @@ class JsonlStore:
 
     def append(self, stream: str, record: object) -> bool:
         """Append one record, returning false for an already-durable equal ID."""
+        if self._poisoned:
+            raise StorePoisonedError("store_poisoned_reopen_required")
         self._category(stream)
         row, record_digest, primitive = self._row(stream, record)
         existing = self._index.setdefault(stream, {}).get(row["record_id"])
@@ -174,20 +222,24 @@ class JsonlStore:
                 return False
             raise ConflictingRecordError("duplicate_record_id_conflict")
         data = canonical_json_bytes(row) + b"\n"
-        writer = self._writers.get(stream)
-        path = self._path(stream)
-        created = writer is None and not path.exists()
-        if writer is None:
-            writer = self._writer_factory(path)
-            self._writers[stream] = writer
-        written = writer.write(data)
-        if written != len(data):
-            raise OSError("short_stream_write")
-        writer.flush()
-        writer.fsync()
-        if created:
-            self._fsync_directory(path.parent)
-        self._remember(stream, row["record_id"], record_digest, primitive)
+        try:
+            writer = self._writers.get(stream)
+            path = self._path(stream)
+            created = writer is None and not path.exists()
+            if writer is None:
+                writer = self._writer_factory(path)
+                self._writers[stream] = writer
+            written = writer.write(data)
+            if written != len(data):
+                raise OSError("short_stream_write")
+            writer.flush()
+            writer.fsync()
+            if created:
+                self._fsync_directory(path.parent)
+            self._remember(stream, row["record_id"], record_digest, primitive)
+        except Exception:
+            self._poison()
+            raise
         return True
 
     def records(self, stream: str) -> Iterator[dict[str, Any]]:
