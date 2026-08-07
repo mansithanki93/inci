@@ -154,7 +154,7 @@ class ReplayVerifier:
                 probability = predict_prematch(artifact, match_start=started_at, tour=binding.tour, surface=binding.surface, player_a_id=binding.model_player_a_id, player_b_id=binding.model_player_b_id)
             except (KeyError, TypeError, ValueError) as error:
                 raise ReplayError("prematch_recomputation_invalid") from error
-            if binding.match_id != manifest["match_id"] or binding.scheduled_at != started_at or str(probability) != manifest["prematch_probability"]:
+            if binding.match_id != manifest["match_id"] or binding.scheduled_at != started_at or Decimal(manifest["prematch_probability"]) != probability:
                 raise ReplayError("prematch_recomputation_mismatch")
 
     def _recompute_predictions(self, raw_rows, manifests, artifact_rows, prediction_rows) -> None:
