@@ -163,6 +163,13 @@ class AdaptiveSession:
             raise AdaptiveError("artifact_change_refused")
 
     def predict(self, previous: LiveTennisScore, current: LiveTennisScore) -> AdaptivePrediction:
+        """Predict and update only under the pinned Decimal context."""
+        with localcontext() as context:
+            context.prec = _CONTEXT_PRECISION
+            context.rounding = ROUND_HALF_EVEN
+            return self._predict_pinned(previous, current)
+
+    def _predict_pinned(self, previous: LiveTennisScore, current: LiveTennisScore) -> AdaptivePrediction:
         classification = classify_transition(previous, current)
         if not classification.actionable or classification.point_winner is None or previous.match.match_id != current.match.match_id:
             raise AdaptiveError("transition_not_adjacent")
@@ -181,7 +188,7 @@ class AdaptiveSession:
             probability = sigmoid(+(baseline + linear_score(self._artifact.coefficients, tuple(features[name] for name in ADAPTIVE_FEATURE_ORDER))))
             delta = +(probability - self._prematch)
         output = AdaptivePrediction(
-            prediction_id=record_id("adaptive_prediction", {"artifact_digest": self._artifact.artifact_digest, "match_id": previous.match.match_id, "previous": previous, "current": current, "features": tuple(features.items()), "prematch": self._prematch, "point_probability": point_probability, "points": self._points, "break": self._break_a}),
+            prediction_id=record_id("adaptive_prediction", {"artifact_digest": self._artifact.artifact_digest, "match_id": previous.match.match_id, "previous": previous, "current": current, "features": tuple(features.items()), "prematch": self._prematch, "point_probability": point_probability, "point_weight": _weight(features, self._prematch), "points": self._points, "break": self._break_a}),
             artifact_digest=self._artifact.artifact_digest, probability_a=probability, delta=delta, point_weight=_weight(features, self._prematch), point_probability_a=point_probability, match_id=previous.match.match_id, prematch_probability=self._prematch, point_winner=classification.point_winner,
             features=tuple(features.items()),
         )

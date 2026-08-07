@@ -130,12 +130,17 @@ class AdaptiveSessionTests(unittest.TestCase):
 
     def test_probability_and_ids_are_independent_of_ambient_decimal_context(self) -> None:
         values = []
+        coefficients = [Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER]
+        coefficients[ADAPTIVE_FEATURE_ORDER.index("recent_server_residual_a")] = Decimal("0.12345678901234567890")
+        point_coefficients = tuple(Decimal("0.12345678901234567890") for _ in range(7))
         for precision in (8, 28, 50):
             with localcontext() as context:
                 context.prec = precision
-                session = AdaptiveSession(artifact(), prematch_probability=Decimal("0.6"), started_at=START)
-                item = session.predict(live(score(), 0), live(score(points_a="40"), 30))
-                values.append((item.prediction_id, item.probability_a, item.delta))
+                value = AdaptiveArtifact.create(cutoff=START - timedelta(days=1), source_digests=("a" * 64,), coefficients=tuple(coefficients), point_coefficients=point_coefficients)
+                session = AdaptiveSession(value, prematch_probability=Decimal("0.612345678901234567890123456789"), started_at=START)
+                first = session.predict(live(score(), 0), live(score(points_a="40"), 30))
+                item = session.predict(live(score(points_a="40"), 30), live(score(points_a="40", points_b="30"), 60))
+                values.append((first, item))
         self.assertEqual(values[0], values[1])
         self.assertEqual(values[1], values[2])
 
