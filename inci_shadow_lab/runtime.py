@@ -91,7 +91,8 @@ class ShadowRuntime:
         if type(prematch_artifact) is not PrematchArtifact or type(adaptive_artifact) is not AdaptiveArtifact or type(trade_value_artifact) is not TradeValueArtifact:
             raise RuntimeError("runtime_artifact_invalid")
         self._validate_artifacts(prematch_artifact, adaptive_artifact, trade_value_artifact)
-        validate_binding(binding, LiveTennisMatch(binding.match_id, "atp", binding.player_a_id, "A", binding.player_b_id, "B", 3, "live", "hard"))
+        if type(binding) is not Binding:
+            raise RuntimeError("runtime_binding_invalid")
         self.store = store
         self._binding = binding
         self._prematch_artifact = prematch_artifact
@@ -142,14 +143,15 @@ class ShadowRuntime:
             restored = self._restore(match, prematch_probability)
             if restored is not None:
                 return restored
-        started_at = _utc(self._clock(), "clock")
+        collector_started_at = _utc(self._clock(), "clock")
+        started_at = match.scheduled_at
         if self._prematch_artifact.cutoff >= started_at or self._adaptive_artifact.cutoff >= started_at or self._trade_value_artifact.cutoff >= started_at:
             raise RuntimeError("artifact_cutoff_not_before_start")
         binding_digest = digest("binding_record", self._binding)
         pins = (("adaptive", self._adaptive_artifact.artifact_digest), ("prematch", self._prematch_artifact.artifact_digest), ("trade_value", self._trade_value_artifact.artifact_digest))
         surface = match.surface.upper()
-        payload = {"match_id": match.match_id, "started_at": started_at, "binding_digest": binding_digest, "prematch_probability": prematch_probability, "artifact_digests": pins, "surface": surface}
-        manifest = MatchManifest(record_id=record_id("match_manifest", payload), match_id=match.match_id, started_at=started_at, binding_digest=binding_digest, prematch_probability=prematch_probability, artifact_digests=pins, surface=surface)
+        payload = {"match_id": match.match_id, "started_at": started_at, "collector_started_at": collector_started_at, "binding_digest": binding_digest, "prematch_probability": prematch_probability, "artifact_digests": pins, "surface": surface}
+        manifest = MatchManifest(record_id=record_id("match_manifest", payload), match_id=match.match_id, started_at=started_at, collector_started_at=collector_started_at, binding_digest=binding_digest, prematch_probability=prematch_probability, artifact_digests=pins, surface=surface)
         if self._manifest is not None:
             if self._manifest.match_id != match.match_id or self._manifest.artifact_digests != manifest.artifact_digests or self._manifest.binding_digest != manifest.binding_digest:
                 raise RuntimeError("active_match_manifest_change")
@@ -407,7 +409,7 @@ class ShadowRuntime:
             raise RuntimeError("active_match_prematch_change")
         manifest = MatchManifest(
             record_id=item["record_id"], match_id=item["match_id"],
-            started_at=self._parse_utc(item["started_at"]), binding_digest=item["binding_digest"], prematch_probability=Decimal(item["prematch_probability"]), artifact_digests=pins, surface=item["surface"],
+            started_at=self._parse_utc(item["started_at"]), collector_started_at=self._parse_utc(item["collector_started_at"]), binding_digest=item["binding_digest"], prematch_probability=Decimal(item["prematch_probability"]), artifact_digests=pins, surface=item["surface"],
         )
         self._manifest = manifest
         self._prematch_probability = prematch_probability
@@ -472,7 +474,7 @@ class ShadowRuntime:
             stored_match, stored_observation = row["match"], row["observation"]
             match = LiveTennisMatch(
                 stored_match["match_id"], stored_match["tour"], stored_match["player_a_id"], stored_match["player_a_name"],
-                stored_match["player_b_id"], stored_match["player_b_name"], stored_match["best_of"], stored_match["status"], stored_match["surface"],
+                stored_match["player_b_id"], stored_match["player_b_name"], stored_match["best_of"], stored_match["status"], stored_match["surface"], self._parse_utc(stored_match["scheduled_at"]),
             )
             score_row = stored_observation["score"]
             score = Score(score_row["sets_a"], score_row["sets_b"], score_row["games_a"], score_row["games_b"], score_row["points_a"], score_row["points_b"], PlayerSide(score_row["server"]))

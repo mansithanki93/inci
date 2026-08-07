@@ -104,6 +104,7 @@ class LiveTennisMatch:
     best_of: int
     status: str
     surface: str
+    scheduled_at: datetime
 
     def __post_init__(self) -> None:
         if (
@@ -115,10 +116,14 @@ class LiveTennisMatch:
             or self.surface not in {"hard", "clay", "grass"}
         ):
             raise ValueError("live_tennis_match_invalid")
+        scheduled = _utc_datetime(self.scheduled_at)
+        if scheduled is None:
+            raise ValueError("live_tennis_match_invalid")
+        object.__setattr__(self, "scheduled_at", scheduled)
 
     @property
-    def identity(self) -> tuple[str, str, str, str, str, int]:
-        return (self.match_id, self.tour, self.surface, self.player_a_id, self.player_b_id, self.best_of)
+    def identity(self) -> tuple[str, str, str, str, str, int, datetime]:
+        return (self.match_id, self.tour, self.surface, self.player_a_id, self.player_b_id, self.best_of, self.scheduled_at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +160,7 @@ def normalize_match(
     match_id = _identifier(row.get("id"))
     tour = row.get("tour")
     surface = row.get("surface")
+    scheduled_at = _utc_datetime(row.get("scheduled_time"))
     status = row.get("status")
     if (
         match_id is None
@@ -162,6 +168,7 @@ def normalize_match(
         or tour.casefold() not in _ELIGIBLE_TOURS
         or type(surface) is not str
         or surface.casefold() not in {"hard", "clay", "grass"}
+        or scheduled_at is None
         or type(status) is not str
         or status.casefold() not in _ELIGIBLE_STATUSES
         or row.get("is_doubles") is not False
@@ -197,6 +204,7 @@ def normalize_match(
         best_of=3,
         status=status.casefold(),
         surface=surface.casefold(),
+        scheduled_at=scheduled_at,
     )
 
 

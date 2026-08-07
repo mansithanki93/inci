@@ -501,6 +501,7 @@ class MatchManifest:
     record_id: str
     match_id: str
     started_at: datetime
+    collector_started_at: datetime
     binding_digest: str
     prematch_probability: Decimal
     artifact_digests: tuple[tuple[str, str], ...]
@@ -510,6 +511,7 @@ class MatchManifest:
         _require_text(self.record_id, "record_id")
         _require_text(self.match_id, "match_id")
         object.__setattr__(self, "started_at", _require_utc(self.started_at, "started_at"))
+        object.__setattr__(self, "collector_started_at", _require_utc(self.collector_started_at, "collector_started_at"))
         _require_digest(self.binding_digest, "binding_digest")
         _require_decimal(self.prematch_probability, "prematch_probability", minimum=Decimal("0"), maximum=Decimal("1"), inclusive_minimum=False)
         if self.prematch_probability == Decimal("1"):

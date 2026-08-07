@@ -344,7 +344,7 @@ def _swap_score(value: object):
 
 def _swap_live(value: LiveTennisScore) -> LiveTennisScore:
     from .live_tennis import LiveTennisMatch
-    return LiveTennisScore(LiveTennisMatch(value.match.match_id, value.match.tour, value.match.player_b_id, value.match.player_b_name, value.match.player_a_id, value.match.player_a_name, value.match.best_of, value.match.status, value.match.surface), _swap_score(value.score), value.provider_at, value.received_at)
+    return LiveTennisScore(LiveTennisMatch(value.match.match_id, value.match.tour, value.match.player_b_id, value.match.player_b_name, value.match.player_a_id, value.match.player_a_name, value.match.best_of, value.match.status, value.match.surface, value.match.scheduled_at), _swap_score(value.score), value.provider_at, value.received_at)
 
 
 def build_training_rows(*, artifact: AdaptiveArtifact, prematch_probability: Decimal, started_at: datetime, evidence: tuple[tuple[object, ...], ...], terminal: Terminal) -> tuple[AdaptiveTrainingRow, ...]:

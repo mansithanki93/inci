@@ -18,6 +18,7 @@ def match_payload(**overrides: object) -> dict[str, object]:
         "id": "match-123",
         "tour": "atp",
         "surface": "hard",
+        "scheduled_time": "2026-08-07T11:00:00Z",
         "status": "live",
         "is_doubles": False,
         "format": "BO3",
@@ -152,10 +153,10 @@ class LiveTennisNormalizationTests(unittest.TestCase):
 
     def test_direct_match_requires_supported_enrollment_and_surface_is_transition_identity(self) -> None:
         with self.assertRaises(ValueError):
-            LiveTennisMatch("m", "atp", "a", "A", "b", "B", 3, "live", "carpet")
+            LiveTennisMatch("m", "atp", "a", "A", "b", "B", 3, "live", "carpet", RECEIVED)
         original = snapshot(tennis_score())
         amended = LiveTennisScore(
-            LiveTennisMatch("match-123", "atp", "player-a", "Player A", "player-b", "Player B", 3, "live", "clay"),
+            LiveTennisMatch("match-123", "atp", "player-a", "Player A", "player-b", "Player B", 3, "live", "clay", original.match.scheduled_at),
             original.score, original.provider_at + timedelta(seconds=1), original.received_at + timedelta(seconds=1),
         )
         self.assertEqual(classify_transition(original, amended).kind, TransitionKind.INVALID)

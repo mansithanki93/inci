@@ -211,7 +211,7 @@ class SyntheticEndToEndTests(unittest.TestCase):
 
         learned = train_models(dataset(), CONFIG).artifacts
         start = datetime(2026, 8, 8, tzinfo=timezone.utc)
-        live_match = LiveTennisMatch("unseen-match", "atp", "unseen-a", "A", "unseen-b", "B", 3, "live", "hard")
+        live_match = LiveTennisMatch("unseen-match", "atp", "unseen-a", "A", "unseen-b", "B", 3, "live", "hard", start - timedelta(minutes=1))
         live_binding = Binding("unseen-binding", "unseen-match", "unseen-event", "unseen-a-yes", "unseen-b-yes", "unseen-a", "unseen-b", "f" * 64)
         prematch = bootstrap_artifact(cutoff=start - timedelta(days=1), supported_players=(("ATP", "unseen-a"), ("ATP", "unseen-b")), supported_surfaces=("HARD",))
 

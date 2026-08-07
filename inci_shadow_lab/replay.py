@@ -308,7 +308,7 @@ class ReplayVerifier:
             assert isinstance(match_row, dict) and isinstance(observation, dict)
             match = LiveTennisMatch(
                 match_row["match_id"], match_row["tour"], match_row["player_a_id"], match_row["player_a_name"],
-                match_row["player_b_id"], match_row["player_b_name"], match_row["best_of"], match_row["status"], match_row["surface"],
+                match_row["player_b_id"], match_row["player_b_name"], match_row["best_of"], match_row["status"], match_row["surface"], ReplayVerifier._timestamp(match_row["scheduled_at"]),
             )
             score_row = observation["score"]
             assert isinstance(score_row, dict)
