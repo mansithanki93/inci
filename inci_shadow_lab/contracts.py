@@ -12,6 +12,7 @@ from typing import Any
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _POINTS = frozenset({"0", "15", "30", "40", "AD"})
+_TIEBREAK_POINT = re.compile(r"TB:(?:0|[1-9][0-9]*)\Z")
 
 
 class ContractError(ValueError):
@@ -112,10 +113,14 @@ class Score:
     def __post_init__(self) -> None:
         for name in ("sets_a", "sets_b", "games_a", "games_b"):
             _require_int(getattr(self, name), name)
-        if self.points_a not in _POINTS or self.points_b not in _POINTS:
+        if not _score_point(self.points_a) or not _score_point(self.points_b):
             raise ContractError("score_points_invalid")
         if not isinstance(self.server, PlayerSide):
             raise ContractError("server_invalid")
+
+
+def _score_point(value: object) -> bool:
+    return type(value) is str and (value in _POINTS or _TIEBREAK_POINT.fullmatch(value) is not None)
 
 
 @dataclass(frozen=True, slots=True)
