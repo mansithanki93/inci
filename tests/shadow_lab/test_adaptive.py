@@ -178,10 +178,27 @@ class AdaptiveTrainingTests(unittest.TestCase):
 
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0].label, rows[0].point_winner), (1, PlayerSide.A))
+        self.assertEqual(rows[0].prematch_probability, Decimal("0.5"))
         with self.assertRaises(AdaptiveError):
             build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, observation(previous, "d" * 64), current_observation, transition),), terminal=terminal)
         with self.assertRaises(AdaptiveError):
             build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, replace(before_observation, observed_at=START - timedelta(seconds=1)), current_observation, transition),), terminal=terminal)
+
+    def test_training_row_persists_exact_frozen_prematch_probability_and_rejects_invalid_values(self) -> None:
+        previous, current = live(score(points_a="30", points_b="15"), 0), live(score(points_a="40", points_b="15"), 30)
+        transition = Transition("transition-exact", "m-1", "b" * 64, "c" * 64, START + timedelta(seconds=30), TransitionKind.ADJACENT_A)
+        terminal = Terminal("terminal-exact", "m-1", START + timedelta(hours=1), TerminalStatus.COMPLETED, PlayerSide.A)
+        evidence = ((previous, current, observation(previous, "b" * 64), observation(current, "c" * 64), transition),)
+        expected = Decimal("0.612345678901234567890123456789")
+        values = []
+        for precision in (8, 28, 50):
+            with localcontext() as context:
+                context.prec = precision
+                values.append(build_training_rows(artifact=artifact(), prematch_probability=expected, started_at=START, evidence=evidence, terminal=terminal)[0].prematch_probability)
+        self.assertEqual(values, [expected, expected, expected])
+        for invalid in (Decimal("0"), Decimal("1"), Decimal("NaN")):
+            with self.subTest(invalid=invalid), self.assertRaises(AdaptiveError):
+                build_training_rows(artifact=artifact(), prematch_probability=invalid, started_at=START, evidence=evidence, terminal=terminal)
         bad = Transition("gap", "m-1", "b" * 64, "c" * 64, START + timedelta(seconds=30), TransitionKind.GAP)
         with self.assertRaises(AdaptiveError):
             build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, bad),), terminal=terminal)

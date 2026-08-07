@@ -124,12 +124,24 @@ class AdaptivePrediction:
 class AdaptiveTrainingRow:
     match_id: str
     artifact_digest: str
+    prematch_probability: Decimal
     transition_id: str
     features: tuple[Decimal, ...]
     label: int
     point_winner: PlayerSide
     point_weight: Decimal
     point_probability_a: Decimal
+
+    def __post_init__(self) -> None:
+        if type(self.match_id) is not str or not self.match_id or type(self.transition_id) is not str or not self.transition_id:
+            raise AdaptiveError("training_row_identity_invalid")
+        if type(self.artifact_digest) is not str or _DIGEST.fullmatch(self.artifact_digest) is None:
+            raise AdaptiveError("training_row_artifact_invalid")
+        _decimal(self.prematch_probability, "training_row_prematch_probability", low=Decimal("1e-24"), high=_ONE - Decimal("1e-24"))
+        _decimal(self.point_weight, "training_row_point_weight", low=_ZERO)
+        _decimal(self.point_probability_a, "training_row_point_probability", low=Decimal("1e-24"), high=_ONE - Decimal("1e-24"))
+        if type(self.features) is not tuple or any(type(value) is not Decimal or not value.is_finite() for value in self.features) or type(self.label) is not int or self.label not in (0, 1) or not isinstance(self.point_winner, PlayerSide):
+            raise AdaptiveError("training_row_invalid")
 
 
 class AdaptiveSession:
@@ -354,7 +366,7 @@ def build_training_rows(*, artifact: AdaptiveArtifact, prematch_probability: Dec
         ):
             raise AdaptiveError("training_transition_invalid")
         prediction = session.predict(before, after)
-        rows.append(AdaptiveTrainingRow(terminal.match_id, artifact.artifact_digest, transition.record_id, tuple(value for _, value in prediction.features), 1 if terminal.result is PlayerSide.A else 0, prediction.point_winner, prediction.point_weight, prediction.point_probability_a))
+        rows.append(AdaptiveTrainingRow(terminal.match_id, artifact.artifact_digest, prematch_probability, transition.record_id, tuple(value for _, value in prediction.features), 1 if terminal.result is PlayerSide.A else 0, prediction.point_winner, prediction.point_weight, prediction.point_probability_a))
         previous_at = after.received_at
         transition_ids.add(transition.record_id)
     return tuple(rows)
