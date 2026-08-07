@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from io import StringIO
 import tempfile
 import unittest
 
@@ -119,6 +120,39 @@ class RuntimeCollectionTests(unittest.TestCase):
             self.assertEqual(tuple(item["kind"] for item in transitions), ("adjacent_a", "duplicate"))
             self.assertEqual(len(tuple(runtime.store.records("derived_adaptive_predictions"))), 1)
 
+    def test_gap_rebases_adaptive_chain_before_the_next_legal_point(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = self.make_runtime(Path(directory))
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            runtime.collect_once(snapshot("40", 60), raw_payload={"n": 2}, books=books(60))
+            at = START + timedelta(seconds=90)
+            next_score = LiveTennisScore(match(), Score(0, 0, 1, 0, "0", "0", PlayerSide.B), at, at)
+            result = runtime.collect_once(next_score, raw_payload={"n": 3}, books=books(90))
+            self.assertIsNotNone(result.opportunity)
+
+    def test_duplicate_rebases_adaptive_chain_before_the_next_legal_point(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = self.make_runtime(Path(directory))
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            runtime.collect_once(snapshot("15", 60), raw_payload={"n": 2}, books=books(60))
+            self.assertIsNotNone(runtime.collect_once(snapshot("30", 90), raw_payload={"n": 3}, books=books(90)).opportunity)
+
+    def test_restart_rebuilds_prior_opportunities_for_horizon_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = self.make_runtime(root)
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            runtime.store.close()
+            restarted = self.make_runtime(root)
+            restarted.start(match(), prematch_probability=Decimal("0.5"))
+            self.assertEqual(len(restarted.label_horizons(books=books(60) + books(90) + books(330))), 9)
+
     def test_raw_failure_prevents_every_derived_record(self) -> None:
         class FailingRawStore(JsonlStore):
             def append(self, stream, record):
@@ -156,6 +190,17 @@ class RuntimeCollectionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             validate_binding(binding(), bad)
 
+    def test_runtime_rejects_tampered_or_non_neutral_bootstrap_artifacts(self) -> None:
+        from dataclasses import replace
+        from inci_shadow_lab.adaptive import AdaptiveArtifact
+        from inci_shadow_lab.runtime import RuntimeError, ShadowRuntime
+        with tempfile.TemporaryDirectory() as directory:
+            prematch, adaptive, trade_value = artifacts()
+            bad_bootstrap = AdaptiveArtifact.create(cutoff=START - timedelta(days=1), source_digests=(), coefficients=tuple(Decimal("1") for _ in adaptive.coefficients), training_kind="bootstrap")
+            for changed in ((prematch, bad_bootstrap, trade_value), (replace(prematch, artifact_digest="0" * 64), adaptive, trade_value)):
+                with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                    ShadowRuntime(store=JsonlStore(Path(directory) / str(len(changed))), binding=binding(), prematch_artifact=changed[0], adaptive_artifact=changed[1], trade_value_artifact=changed[2], broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None)
+
     def test_transport_collection_uses_monotonic_thirty_second_deadlines(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.make_runtime(Path(directory))
@@ -181,6 +226,20 @@ class CliTests(unittest.TestCase):
             for command in ("validate-binding", "collect", "label-horizons", "reconcile-settlement", "train-prematch", "train-adaptive", "train-trade-value", "evaluate", "report"):
                 with self.subTest(command=command):
                     self.assertEqual(main([command, "--store", str(root), "--dry-run"]), 0)
+
+    def test_non_dry_commands_require_and_execute_injected_effect_handlers(self) -> None:
+        from inci_shadow_lab.cli import main
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main(["init-store", "--store", str(root)])
+            seen: list[tuple[str, Path]] = []
+            handlers = {
+                command: (lambda command: lambda store: seen.append((command, store)))(command)
+                for command in ("validate-binding", "collect", "label-horizons", "reconcile-settlement", "train-prematch", "train-adaptive", "train-trade-value", "evaluate")
+            }
+            for command in handlers:
+                self.assertEqual(main([command, "--store", str(root)], handlers=handlers, stdout=StringIO()), 0)
+            self.assertEqual(tuple(command for command, _ in seen), tuple(handlers))
 
 
 if __name__ == "__main__":

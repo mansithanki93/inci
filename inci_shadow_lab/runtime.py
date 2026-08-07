@@ -10,12 +10,12 @@ from typing import Any
 
 from .adaptive import AdaptiveArtifact, AdaptiveSession
 from .canonical import digest, record_id, to_primitive
-from .contracts import Binding, MatchManifest, PlayerSide, ProviderObservation, Score, Terminal, Transition, TransitionKind
+from .contracts import Action, ActionKind, Binding, BookLevel, Fill, FillOutcome, MatchManifest, PlayerSide, ProviderObservation, Score, Terminal, Transition, TransitionKind
 from .kalshi_public import KalshiMarket
 from .labels import HorizonLabeler, SettlementLabeler
 from .live_tennis import LiveTennisMatch, LiveTennisScore
 from .paper_broker import PaperBroker, PaperOpportunity
-from .prematch import PrematchArtifact
+from .prematch import PrematchArtifact, _artifact_payload
 from .store import JsonlStore
 from .tennis_transition import classify_transition
 from .training import TradeValueArtifact
@@ -69,7 +69,7 @@ class ShadowRuntime:
         "_adaptive_artifact", "_binding", "_broker", "_clock", "_horizon_labeler",
         "_last", "_last_opportunity", "_manifest", "_opportunities", "_prematch_artifact", "_prematch_probability",
         "_sessions", "_settlement_labeler", "_sleep", "store",
-        "_trade_value_artifact",
+        "_trade_value_artifact", "_poisoned",
     )
 
     def __init__(
@@ -90,6 +90,7 @@ class ShadowRuntime:
             raise RuntimeError("runtime_dependency_invalid")
         if type(prematch_artifact) is not PrematchArtifact or type(adaptive_artifact) is not AdaptiveArtifact or type(trade_value_artifact) is not TradeValueArtifact:
             raise RuntimeError("runtime_artifact_invalid")
+        self._validate_artifacts(prematch_artifact, adaptive_artifact, trade_value_artifact)
         validate_binding(binding, LiveTennisMatch(binding.match_id, "atp", binding.player_a_id, "A", binding.player_b_id, "B", 3, "live"))
         self.store = store
         self._binding = binding
@@ -107,6 +108,24 @@ class ShadowRuntime:
         self._prematch_probability: Decimal | None = None
         self._last_opportunity: PaperOpportunity | None = None
         self._opportunities: dict[str, PaperOpportunity] = {}
+        self._poisoned = False
+
+    @staticmethod
+    def _validate_artifacts(prematch: PrematchArtifact, adaptive: AdaptiveArtifact, trade_value: TradeValueArtifact) -> None:
+        try:
+            adaptive.__post_init__()
+            trade_value.__post_init__()
+        except ValueError as error:
+            raise RuntimeError("runtime_artifact_invalid") from error
+        if digest("prematch_artifact", _artifact_payload(prematch)) != prematch.artifact_digest:
+            raise RuntimeError("prematch_artifact_digest_invalid")
+        if adaptive.training_kind == "bootstrap" and (adaptive.source_digests or any(value != 0 for value in adaptive.coefficients) or any(value != 0 for value in adaptive.point_coefficients)):
+            raise RuntimeError("adaptive_bootstrap_not_neutral")
+        if prematch.training_kind == "bootstrap" and (
+            prematch.source_digests or prematch.sample_count != 0 or prematch.match_count != 0
+            or any(model.sample_count != 0 or model.match_count != 0 or any(value != 0 for value in model.coefficients) for model in prematch.tour_models)
+        ):
+            raise RuntimeError("prematch_bootstrap_not_neutral")
 
     def require_artifacts(self, prematch: PrematchArtifact, adaptive: AdaptiveArtifact, trade_value: TradeValueArtifact) -> None:
         """An active manifest is immutable even if callers present new objects."""
@@ -126,13 +145,15 @@ class ShadowRuntime:
         started_at = _utc(self._clock(), "clock")
         if self._prematch_artifact.cutoff >= started_at or self._adaptive_artifact.cutoff >= started_at or self._trade_value_artifact.cutoff >= started_at:
             raise RuntimeError("artifact_cutoff_not_before_start")
+        binding_digest = digest("binding_record", self._binding)
         pins = (("adaptive", self._adaptive_artifact.artifact_digest), ("prematch", self._prematch_artifact.artifact_digest), ("trade_value", self._trade_value_artifact.artifact_digest))
-        payload = {"match_id": match.match_id, "started_at": started_at, "binding_digest": self._binding.reviewed_digest, "prematch_probability": prematch_probability, "artifact_digests": pins}
-        manifest = MatchManifest(record_id=record_id("match_manifest", payload), match_id=match.match_id, started_at=started_at, binding_digest=self._binding.reviewed_digest, prematch_probability=prematch_probability, artifact_digests=pins)
+        payload = {"match_id": match.match_id, "started_at": started_at, "binding_digest": binding_digest, "prematch_probability": prematch_probability, "artifact_digests": pins}
+        manifest = MatchManifest(record_id=record_id("match_manifest", payload), match_id=match.match_id, started_at=started_at, binding_digest=binding_digest, prematch_probability=prematch_probability, artifact_digests=pins)
         if self._manifest is not None:
             if self._manifest.match_id != match.match_id or self._manifest.artifact_digests != manifest.artifact_digests or self._manifest.binding_digest != manifest.binding_digest:
                 raise RuntimeError("active_match_manifest_change")
             return self._manifest
+        self._persist_binding_and_config(binding_digest)
         self._persist_artifacts()
         self.store.append("derived_match_manifests", manifest)
         self._manifest = manifest
@@ -140,6 +161,8 @@ class ShadowRuntime:
         return manifest
 
     def collect_once(self, snapshot: LiveTennisScore, *, raw_payload: object, books: tuple[Any, ...]) -> CollectionResult:
+        if self._poisoned:
+            raise RuntimeError("runtime_poisoned_reopen_required")
         if self._manifest is None or self._prematch_probability is None:
             raise RuntimeError("match_not_started")
         if type(snapshot) is not LiveTennisScore:
@@ -147,30 +170,48 @@ class ShadowRuntime:
         validate_binding(self._binding, snapshot.match)
         if snapshot.received_at < self._manifest.started_at:
             raise RuntimeError("snapshot_before_manifest")
-        observation = self._persist_raw_snapshot(snapshot, raw_payload)
-        self._persist_raw_books(books)
+        raw_persisted = False
+        try:
+            observation = self._persist_raw_snapshot(snapshot, raw_payload)
+            raw_persisted = True
+            self._persist_raw_books(books)
+        except Exception:
+            if raw_persisted:
+                self._poisoned = True
+            raise
         prior = self._last.get(snapshot.match.match_id)
-        self._last[snapshot.match.match_id] = (snapshot, observation)
         if prior is None:
             self._sessions[snapshot.match.match_id] = AdaptiveSession(self._adaptive_artifact, prematch_probability=self._prematch_probability, started_at=snapshot.received_at)
+            self._last[snapshot.match.match_id] = (snapshot, observation)
             return CollectionResult(observation, None, None)
         previous, previous_observation = prior
         classification = classify_transition(previous, snapshot)
         transition = self._transition(previous_observation, observation, snapshot.received_at, classification.kind)
-        self.store.append("derived_transitions", transition)
+        try:
+            self.store.append("derived_transitions", transition)
+        except Exception:
+            self._poisoned = True
+            raise
         if not classification.actionable:
+            self._sessions[snapshot.match.match_id] = AdaptiveSession(self._adaptive_artifact, prematch_probability=self._prematch_probability, started_at=snapshot.received_at)
+            self._last[snapshot.match.match_id] = (snapshot, observation)
             return CollectionResult(observation, transition, None)
-        session = self._sessions[snapshot.match.match_id]
-        prediction = session.predict(previous, snapshot)
-        self.store.append("derived_adaptive_predictions", {"record_id": prediction.prediction_id, "prediction": prediction})
-        opportunity = self._broker.simulate(
-            match_id=snapshot.match.match_id, transition_digest=digest("derived_transition", transition),
-            decided_at=snapshot.received_at, binding=self._binding, requested_quantity=Decimal("1"), books=books,
-        )
-        for action in opportunity.actions:
-            self.store.append("derived_actions", action)
-        for fill in opportunity.fills:
-            self.store.append("derived_fills", fill)
+        try:
+            session = self._sessions[snapshot.match.match_id]
+            prediction = session.predict(previous, snapshot)
+            self.store.append("derived_adaptive_predictions", {"record_id": prediction.prediction_id, "prediction": prediction})
+            opportunity = self._broker.simulate(
+                match_id=snapshot.match.match_id, transition_digest=digest("derived_transition", transition),
+                decided_at=snapshot.received_at, binding=self._binding, requested_quantity=Decimal("1"), books=books,
+            )
+            for action in opportunity.actions:
+                self.store.append("derived_actions", action)
+            for fill in opportunity.fills:
+                self.store.append("derived_fills", fill)
+        except Exception:
+            self._poisoned = True
+            raise
+        self._last[snapshot.match.match_id] = (snapshot, observation)
         self._last_opportunity = opportunity
         self._opportunities[opportunity.opportunity_id] = opportunity
         return CollectionResult(observation, transition, opportunity)
@@ -273,6 +314,17 @@ class ShadowRuntime:
         ):
             self.store.append("derived_artifacts", {"record_id": record_id("artifact_evidence", {"kind": kind, "artifact_digest": artifact_digest}), "kind": kind, "artifact_digest": artifact_digest, "artifact": artifact})
 
+    def _persist_binding_and_config(self, binding_digest: str) -> None:
+        self.store.append("derived_bindings", self._binding)
+        payload = {
+            "match_id": self._binding.match_id, "binding_digest": binding_digest, "requested_quantity": Decimal("1"),
+            "latency_ms": int(self._broker._latency.total_seconds() * 1000),
+            "max_staleness_ms": int(self._broker._max_staleness.total_seconds() * 1000),
+            "depth_cap": self._broker._depth_cap,
+            "horizon_max_lateness_ms": int(self._horizon_labeler._max_lateness.total_seconds() * 1000),
+        }
+        self.store.append("derived_runtime_configs", {"record_id": record_id("runtime_config", payload), **payload})
+
     def _restore(self, match: LiveTennisMatch, prematch_probability: Decimal) -> MatchManifest | None:
         """Restore a pinned active chain before accepting another snapshot."""
         manifests = tuple(item for item in self.store.records("derived_match_manifests") if item["match_id"] == match.match_id)
@@ -283,7 +335,7 @@ class ShadowRuntime:
         item = manifests[0]
         pins = tuple((pair[0], pair[1]) for pair in item["artifact_digests"])
         expected = (("adaptive", self._adaptive_artifact.artifact_digest), ("prematch", self._prematch_artifact.artifact_digest), ("trade_value", self._trade_value_artifact.artifact_digest))
-        if item["binding_digest"] != self._binding.reviewed_digest or pins != expected:
+        if item["binding_digest"] != digest("binding_record", self._binding) or pins != expected:
             raise RuntimeError("active_match_manifest_change")
         if item["prematch_probability"] != str(prematch_probability):
             raise RuntimeError("active_match_prematch_change")
@@ -293,15 +345,51 @@ class ShadowRuntime:
         )
         self._manifest = manifest
         self._prematch_probability = prematch_probability
+        if any(item["match_id"] == match.match_id for item in self.store.records("derived_terminals")):
+            raise RuntimeError("match_already_terminal")
         snapshots = tuple(self._read_snapshot(row) for row in self.store.records("raw_score_observations") if row["observation"]["match_id"] == match.match_id)
         if snapshots:
             session = AdaptiveSession(self._adaptive_artifact, prematch_probability=prematch_probability, started_at=snapshots[0][0].received_at)
             for (previous, _), (current, _) in zip(snapshots, snapshots[1:], strict=False):
-                if classify_transition(previous, current).actionable:
+                classification = classify_transition(previous, current)
+                if classification.actionable:
                     session.predict(previous, current)
+                else:
+                    session = AdaptiveSession(self._adaptive_artifact, prematch_probability=prematch_probability, started_at=current.received_at)
             self._sessions[match.match_id] = session
             self._last[match.match_id] = snapshots[-1]
+        self._restore_opportunities()
         return manifest
+
+    def _restore_opportunities(self) -> None:
+        """Rebuild the complete durable opportunity set for post-restart labels."""
+        actions_by_opportunity: dict[str, list[Action]] = {}
+        action_ids: set[str] = set()
+        for item in self.store.records("derived_actions"):
+            action = Action(item["record_id"], item["opportunity_id"], ActionKind(item["action"]), self._parse_utc(item["decided_at"]), Decimal(item["requested_quantity"]))
+            actions_by_opportunity.setdefault(action.opportunity_id, []).append(action)
+            action_ids.add(action.record_id)
+        fills: dict[str, Fill] = {}
+        for item in self.store.records("derived_fills"):
+            levels = tuple(BookLevel(Decimal(level["price"]), Decimal(level["quantity"])) for level in item["depth_walk"])
+            fill = Fill(
+                item["record_id"], item["action_id"], item["market_ticker"], item["source_book_id"], item["source_book_raw_digest"],
+                self._parse_utc(item["causal_target_at"]), item["simulated_latency_ms"], item["staleness_window_ms"], FillOutcome(item["outcome"]),
+                self._parse_utc(item["filled_at"]), Decimal(item["quantity"]), None if item["vwap"] is None else Decimal(item["vwap"]), Decimal(item["fee"]), levels,
+            )
+            if fill.action_id not in action_ids or fill.action_id in fills:
+                raise RuntimeError("stored_fill_invalid")
+            fills[fill.action_id] = fill
+        for opportunity_id, actions in actions_by_opportunity.items():
+            by_kind = {action.action: action for action in actions}
+            if len(actions) != 3 or set(by_kind) != {ActionKind.BUY_A, ActionKind.BUY_B, ActionKind.WAIT}:
+                raise RuntimeError("stored_opportunity_invalid")
+            try:
+                opportunity = PaperOpportunity(opportunity_id, (by_kind[ActionKind.BUY_A], by_kind[ActionKind.BUY_B], by_kind[ActionKind.WAIT]), (fills[by_kind[ActionKind.BUY_A].record_id], fills[by_kind[ActionKind.BUY_B].record_id]))
+            except KeyError as error:
+                raise RuntimeError("stored_opportunity_invalid") from error
+            self._opportunities[opportunity_id] = opportunity
+            self._last_opportunity = opportunity
 
     @staticmethod
     def _parse_utc(value: object) -> datetime:

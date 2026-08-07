@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from collections.abc import Callable, Mapping
 from typing import Sequence, TextIO
 
 from .replay import ReplayVerifier
@@ -26,7 +27,10 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> int:
+CommandHandler = Callable[[Path], object]
+
+
+def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, handlers: Mapping[str, CommandHandler] | None = None) -> int:
     output = sys.stdout if stdout is None else stdout
     args = _parser().parse_args(argv)
     root = Path(args.store)
@@ -42,7 +46,11 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
         summary = ReplayVerifier(root).verify()
         print(f"report: {NO_EDGE_CLAIM}; replay transitions={summary.transition_count}", file=output)
         return 0
-    # Operational inputs are deliberately injected by an embedding application;
-    # this CLI never manufactures transport credentials or a network client.
-    print(f"{args.command}: {NO_EDGE_CLAIM}; supply captured evidence through the runtime API", file=output)
+    handler = None if handlers is None else handlers.get(args.command)
+    if handler is None:
+        _parser().error(f"{args.command} requires an injected paper-only command handler")
+    result = handler(root)
+    if type(result) is int and result != 0:
+        return result
+    print(f"{args.command}: {NO_EDGE_CLAIM}; completed through injected paper-only handler", file=output)
     return 0

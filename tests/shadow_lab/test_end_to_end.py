@@ -7,6 +7,8 @@ import tempfile
 import unittest
 
 from inci_shadow_lab.canonical import to_primitive
+from inci_shadow_lab.canonical import record_id
+from inci_shadow_lab.contracts import TransitionKind
 from inci_shadow_lab.store import JsonlStore
 from tests.shadow_lab.test_runtime_cli import artifacts, binding, books, match, snapshot
 
@@ -63,6 +65,47 @@ class SyntheticEndToEndTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ReplayVerifier(root).verify()
 
+    def test_replay_recomputes_transition_classification_not_only_transition_id(self) -> None:
+        from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
+        from inci_shadow_lab.paper_broker import PaperBroker
+        from inci_shadow_lab.replay import ReplayVerifier
+        from inci_shadow_lab.runtime import ShadowRuntime
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prematch, adaptive, trade_value = artifacts()
+            runtime = ShadowRuntime(store=JsonlStore(root), binding=binding(), prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: snapshot("0", 0).received_at - timedelta(minutes=1))
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            raw = tuple(runtime.store.records("raw_score_observations"))
+            payload = {"match_id": "match-1", "previous_observation_digest": raw[0]["observation"]["raw_digest"], "current_observation_digest": raw[1]["observation"]["raw_digest"], "occurred_at": raw[1]["observation"]["received_at"], "kind": TransitionKind.GAP}
+            runtime.store.append("derived_transitions", {"record_id": record_id("score_transition", payload), **payload})
+            runtime.store.close()
+            with self.assertRaises(ValueError):
+                ReplayVerifier(root).verify()
+
+    def test_replay_recomputes_fill_economics_against_captured_book_depth(self) -> None:
+        from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
+        from inci_shadow_lab.paper_broker import PaperBroker
+        from inci_shadow_lab.replay import ReplayVerifier
+        from inci_shadow_lab.runtime import ShadowRuntime
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prematch, adaptive, trade_value = artifacts()
+            runtime = ShadowRuntime(store=JsonlStore(root), binding=binding(), prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: snapshot("0", 0).received_at - timedelta(minutes=1))
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            fill = next(runtime.store.records("derived_fills"))
+            forged = dict(fill)
+            forged["fee"] = "0"
+            fill_payload = {key: value for key, value in forged.items() if key != "record_id"}
+            forged["record_id"] = record_id("paper_fill", fill_payload)
+            runtime.store.append("derived_fills", forged)
+            runtime.store.close()
+            with self.assertRaises(ValueError):
+                ReplayVerifier(root).verify()
+
     def test_completed_training_freezes_new_artifacts_before_unseen_evaluation(self) -> None:
         """Synthetic history trains before the untouched held-out match report."""
         from inci_shadow_lab.report import EvaluationLedger, evaluate_test_once
@@ -79,6 +122,45 @@ class SyntheticEndToEndTests(unittest.TestCase):
                 generated_at=history.matches[-1].terminal.ended_at + timedelta(days=1), bootstrap_iterations=20,
             )
         self.assertEqual(report.artifact_digest, trained.artifacts.artifact_digest)
+
+    def test_two_live_matches_train_between_and_pin_learned_artifacts_for_unseen_match(self) -> None:
+        from inci_shadow_lab.contracts import Binding, BookLevel, MarketBook, PlayerSide, Score
+        from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
+        from inci_shadow_lab.live_tennis import LiveTennisMatch, LiveTennisScore
+        from inci_shadow_lab.paper_broker import PaperBroker
+        from inci_shadow_lab.prematch import bootstrap_artifact
+        from inci_shadow_lab.runtime import ShadowRuntime
+        from inci_shadow_lab.training import train_models
+        from tests.shadow_lab.test_training import CONFIG, dataset
+
+        learned = train_models(dataset(), CONFIG).artifacts
+        start = datetime(2026, 8, 8, tzinfo=timezone.utc)
+        live_match = LiveTennisMatch("unseen-match", "atp", "unseen-a", "A", "unseen-b", "B", 3, "live")
+        live_binding = Binding("unseen-binding", "unseen-match", "unseen-event", "unseen-a-yes", "unseen-b-yes", "unseen-a", "unseen-b", "f" * 64)
+        prematch = bootstrap_artifact(cutoff=start - timedelta(days=1), supported_players=(("ATP", "unseen-a"), ("ATP", "unseen-b")), supported_surfaces=("HARD",))
+
+        def live_snapshot(points: str, seconds: int) -> LiveTennisScore:
+            at = start + timedelta(seconds=seconds)
+            return LiveTennisScore(live_match, Score(0, 0, 0, 0, points, "0", PlayerSide.A), at, at)
+
+        def live_books(seconds: int) -> tuple[MarketBook, ...]:
+            at = start + timedelta(seconds=seconds)
+            return tuple(MarketBook(f"{ticker}-{seconds}", ticker, at, (BookLevel(Decimal("0.5"), Decimal("2")),), (BookLevel(Decimal("0.55"), Decimal("2")),), digest * 64) for ticker, digest in (("unseen-a-yes", "a"), ("unseen-b-yes", "b")))
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = ShadowRuntime(
+                store=JsonlStore(Path(directory)), binding=live_binding, prematch_artifact=prematch,
+                adaptive_artifact=learned.adaptive, trade_value_artifact=learned.trade_value,
+                broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)),
+                horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(),
+                sleep=lambda _: None, clock=lambda: start - timedelta(minutes=1),
+            )
+            manifest = runtime.start(live_match, prematch_probability=Decimal("0.5"))
+            self.assertEqual(dict(manifest.artifact_digests), {"adaptive": learned.adaptive.artifact_digest, "prematch": prematch.artifact_digest, "trade_value": learned.trade_value.artifact_digest})
+            runtime.collect_once(live_snapshot("0", 0), raw_payload={"point": 0}, books=live_books(0))
+            unseen = runtime.collect_once(live_snapshot("15", 30), raw_payload={"point": 1}, books=live_books(30))
+            self.assertIsNotNone(unseen.opportunity)
+            runtime.store.close()
 
 
 if __name__ == "__main__":
