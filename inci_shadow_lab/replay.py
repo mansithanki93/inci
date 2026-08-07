@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from .canonical import digest, record_id
-from .contracts import PlayerSide, Score
+from .canonical import digest, record_id, to_primitive
+from .contracts import Binding, BookLevel, MarketBook, PlayerSide, Score, Transition, TransitionKind
 from .live_tennis import LiveTennisMatch, LiveTennisScore
 from .store import JsonlStore
 from .tennis_transition import classify_transition
 from fees import fee_usd
+from .paper_broker import PaperBroker
 
 
 class ReplayError(ValueError):
@@ -47,6 +48,8 @@ class ReplayVerifier:
             artifacts = tuple(store.records("derived_artifacts"))
             predictions = tuple(store.records("derived_adaptive_predictions"))
             books = tuple(store.records("raw_market_books"))
+            bindings = tuple(store.records("derived_bindings"))
+            configs = tuple(store.records("derived_runtime_configs"))
         raw_digests = {item["observation"]["raw_digest"] for item in raw}
         snapshots = {item["observation"]["raw_digest"]: self._snapshot(item) for item in raw}
         action_ids = {item["record_id"] for item in actions}
@@ -65,6 +68,7 @@ class ReplayVerifier:
         if len(actions) != len(action_ids) or any(item["action_id"] not in action_ids for item in fills):
             raise ReplayError("action_or_fill_reference_invalid")
         books_by_id = {item["record_id"]: item for item in books}
+        self._recompute_opportunities(transitions, actions, fills, books, bindings, configs)
         seen_fill_actions: set[str] = set()
         for item in fills:
             if item["action_id"] in seen_fill_actions:
@@ -115,6 +119,35 @@ class ReplayVerifier:
         if any(kinds != {"buy_a", "buy_b", "wait"} for kinds in groups.values()):
             raise ReplayError("opportunity_actions_invalid")
         return ReplaySummary(len(raw), len(transitions), len(actions), len(fills), len(horizon), len(settlement))
+
+    def _recompute_opportunities(self, transitions, actions, fills, books, bindings, configs) -> None:
+        if not actions:
+            return
+        if len(bindings) != 1 or len(configs) != 1:
+            raise ReplayError("replay_binding_or_config_missing")
+        binding_row, config = bindings[0], configs[0]
+        try:
+            binding = Binding(binding_row["record_id"], binding_row["match_id"], binding_row["event_ticker"], binding_row["player_a_ticker"], binding_row["player_b_ticker"], binding_row["player_a_id"], binding_row["player_b_id"], binding_row["reviewed_digest"])
+            captured = tuple(
+                MarketBook(row["record_id"], row["market_ticker"], self._timestamp(row["captured_at"]), tuple(BookLevel(Decimal(level["price"]), Decimal(level["quantity"])) for level in row["bids"]), tuple(BookLevel(Decimal(level["price"]), Decimal(level["quantity"])) for level in row["asks"]), row["raw_digest"])
+                for row in books
+            )
+            broker = PaperBroker(latency=timedelta(milliseconds=config["latency_ms"]), max_staleness=timedelta(milliseconds=config["max_staleness_ms"]), depth_cap=None if config["depth_cap"] is None else Decimal(config["depth_cap"]))
+        except (KeyError, TypeError, ValueError) as error:
+            raise ReplayError("replay_config_invalid") from error
+        stored_actions = {item["record_id"]: item for item in actions}
+        stored_fills = {item["action_id"]: item for item in fills}
+        for item in transitions:
+            if item["kind"] not in {TransitionKind.ADJACENT_A.value, TransitionKind.ADJACENT_B.value}:
+                continue
+            transition = Transition(item["record_id"], item["match_id"], item["previous_observation_digest"], item["current_observation_digest"], self._timestamp(item["occurred_at"]), TransitionKind(item["kind"]))
+            expected = broker.simulate(match_id=transition.match_id, transition_digest=digest("derived_transition", transition), decided_at=transition.occurred_at, binding=binding, requested_quantity=Decimal(config["requested_quantity"]), books=captured)
+            for action in expected.actions:
+                if to_primitive(action) != stored_actions.get(action.record_id):
+                    raise ReplayError("action_recomputation_mismatch")
+            for fill in expected.fills:
+                if to_primitive(fill) != stored_fills.get(fill.action_id):
+                    raise ReplayError("fill_recomputation_mismatch")
 
     @staticmethod
     def _snapshot(row: dict[str, object]) -> LiveTennisScore:
