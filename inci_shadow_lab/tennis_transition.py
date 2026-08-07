@@ -9,6 +9,7 @@ from .live_tennis import LiveTennisScore
 
 
 _POINT_ORDER = ("0", "15", "30", "40")
+_REGULAR_POINTS = frozenset((*_POINT_ORDER, "AD"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +28,18 @@ class TransitionClassification:
         return self.kind in (TransitionKind.ADJACENT_A, TransitionKind.ADJACENT_B)
 
 
-def _valid_score(score: Score) -> bool:
+def _legal_regular_points(points_a: str, points_b: str) -> bool:
+    if points_a not in _REGULAR_POINTS or points_b not in _REGULAR_POINTS:
+        return False
+    if points_a == "AD":
+        return points_b == "40"
+    if points_b == "AD":
+        return points_a == "40"
+    return True
+
+
+def is_legal_score(score: Score) -> bool:
+    """Return whether a syntactically valid score is a reachable BO3 state."""
     if type(score) is not Score:
         return False
     if score.sets_a > 2 or score.sets_b > 2 or (score.sets_a == score.sets_b == 2):
@@ -35,9 +47,28 @@ def _valid_score(score: Score) -> bool:
     if score.games_a > 6 or score.games_b > 6:
         return False
     tiebreak = _tiebreak_points(score)
-    if tiebreak is None:
-        return not (score.points_a.startswith("TB:") or score.points_b.startswith("TB:"))
-    return score.games_a == score.games_b == 6
+    has_tiebreak_token = score.points_a.startswith("TB:") or score.points_b.startswith("TB:")
+    match_terminal = score.sets_a == 2 or score.sets_b == 2
+    if match_terminal:
+        return (
+            not has_tiebreak_token
+            and score.games_a == score.games_b == 0
+            and score.points_a == score.points_b == "0"
+        )
+    if tiebreak is not None:
+        a_points, b_points = tiebreak
+        return (
+            score.games_a == score.games_b == 6
+            and not (max(a_points, b_points) >= 7 and abs(a_points - b_points) >= 2)
+        )
+    if has_tiebreak_token or not _legal_regular_points(score.points_a, score.points_b):
+        return False
+    if score.games_a == score.games_b == 6:
+        return False
+    return not (
+        max(score.games_a, score.games_b) >= 6
+        and abs(score.games_a - score.games_b) >= 2
+    )
 
 
 def _other(side: PlayerSide) -> PlayerSide:
@@ -74,14 +105,17 @@ def _game_won(score: Score, winner: PlayerSide) -> Score:
         sets_a += winner is PlayerSide.A
         sets_b += winner is PlayerSide.B
         games_a = games_b = 0
+    points_a = points_b = "0"
+    if games_a == games_b == 6:
+        points_a = points_b = "TB:0"
     return _replace(
         score,
         sets_a=sets_a,
         sets_b=sets_b,
         games_a=games_a,
         games_b=games_b,
-        points_a="0",
-        points_b="0",
+        points_a=points_a,
+        points_b=points_b,
         server=_other(score.server),
     )
 
@@ -138,13 +172,38 @@ def _tiebreak_point_won(score: Score, winner: PlayerSide) -> Score:
 
 def legal_successors(score: Score) -> tuple[ScoreSuccessor, ...]:
     """Return exactly the two score states possible after one visible point."""
-    if not _valid_score(score) or score.sets_a == 2 or score.sets_b == 2:
+    if not is_legal_score(score) or score.sets_a == 2 or score.sets_b == 2:
         return ()
     tiebreak = _tiebreak_points(score)
     if score.games_a == score.games_b == 6 and tiebreak is None:
         return ()
     point_won = _tiebreak_point_won if tiebreak is not None else _point_won
     return tuple(ScoreSuccessor(point_won(score, side), side) for side in (PlayerSide.A, PlayerSide.B))
+
+
+def _strict_componentwise_regression(previous: tuple[int, int], current: tuple[int, int]) -> bool:
+    return current != previous and current[0] <= previous[0] and current[1] <= previous[1]
+
+
+def _point_progress(score: Score) -> int:
+    tiebreak = _tiebreak_points(score)
+    if tiebreak is not None:
+        return sum(tiebreak)
+    if score.points_a == "AD" or score.points_b == "AD":
+        return 7
+    return _POINT_ORDER.index(score.points_a) + _POINT_ORDER.index(score.points_b)
+
+
+def _is_multi_step_regression(previous: Score, current: Score) -> bool:
+    previous_sets = (previous.sets_a, previous.sets_b)
+    current_sets = (current.sets_a, current.sets_b)
+    if current_sets != previous_sets:
+        return _strict_componentwise_regression(previous_sets, current_sets)
+    previous_games = (previous.games_a, previous.games_b)
+    current_games = (current.games_a, current.games_b)
+    if current_games != previous_games:
+        return _strict_componentwise_regression(previous_games, current_games)
+    return _point_progress(current) < _point_progress(previous)
 
 
 def classify_transition(previous: LiveTennisScore, current: LiveTennisScore) -> TransitionClassification:
@@ -161,7 +220,7 @@ def classify_transition(previous: LiveTennisScore, current: LiveTennisScore) -> 
         and current.provider_at < previous.provider_at
     ):
         return TransitionClassification(TransitionKind.INVALID)
-    if not _valid_score(previous.score) or not _valid_score(current.score):
+    if not is_legal_score(previous.score) or not is_legal_score(current.score):
         return TransitionClassification(TransitionKind.INVALID)
     if previous.score == current.score:
         return TransitionClassification(TransitionKind.DUPLICATE)
@@ -170,5 +229,7 @@ def classify_transition(previous: LiveTennisScore, current: LiveTennisScore) -> 
             kind = TransitionKind.ADJACENT_A if successor.point_winner is PlayerSide.A else TransitionKind.ADJACENT_B
             return TransitionClassification(kind, successor.point_winner)
     if any(successor.score == previous.score for successor in legal_successors(current.score)):
+        return TransitionClassification(TransitionKind.CORRECTION)
+    if _is_multi_step_regression(previous.score, current.score):
         return TransitionClassification(TransitionKind.CORRECTION)
     return TransitionClassification(TransitionKind.GAP)

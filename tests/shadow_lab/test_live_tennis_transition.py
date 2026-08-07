@@ -25,6 +25,7 @@ def match_payload(**overrides: object) -> dict[str, object]:
             "p2": {"id": "player-b", "name": "Player B"},
         },
         "round": "Quarterfinal",
+        "round_code": "QF",
     }
     payload.update(overrides)
     return payload
@@ -37,6 +38,7 @@ def score_payload(**overrides: object) -> dict[str, object]:
         "games": [[2], [1]],
         "points": ["30", "15"],
         "server": 1,
+        "is_tiebreak": False,
     }
     payload.update(overrides)
     return payload
@@ -84,6 +86,9 @@ class LiveTennisNormalizationTests(unittest.TestCase):
             ("unknown format", match_payload(format="best of three"), False),
             ("missing player id", match_payload(players={"p1": {"name": "A"}, "p2": {"id": "b", "name": "B"}}), False),
             ("qualifying", match_payload(round="Qualifying"), False),
+            ("qualifying round code", match_payload(round="First round", round_code="Q"), False),
+            ("qualifying stage code", match_payload(round="First round", round_code="Q2"), False),
+            ("qualifying word code", match_payload(round="First round", round_code="QUALIFYING"), False),
             ("not live or completed", match_payload(status="upcoming"), False),
         )
         for name, payload, accepted in cases:
@@ -107,17 +112,30 @@ class LiveTennisNormalizationTests(unittest.TestCase):
         self.assertEqual(accepted.received_at, RECEIVED)
         tiebreak = normalize_score(
             match,
-            score_payload(games=[[6], [6]], points=[6, 5], server=1),
+            score_payload(games=[[6], [6]], points=["6", "5"], server=1, is_tiebreak=True),
             received_at=RECEIVED,
         )
         assert tiebreak is not None
         self.assertEqual(tiebreak.score, tennis_score(games_a=6, games_b=6, points_a="TB:6", points_b="TB:5"))
         bad_cases = (
             ("bad server", score_payload(server=3)),
+            ("null server", score_payload(server=None)),
+            ("null point", score_payload(points=[None, "15"])),
             ("missing provider clock", score_payload(timestamp=None)),
+            ("missing tiebreak flag", {key: value for key, value in score_payload().items() if key != "is_tiebreak"}),
+            ("null tiebreak flag", score_payload(is_tiebreak=None)),
+            ("integer tiebreak flag", score_payload(is_tiebreak=0)),
+            ("unflagged tiebreak", score_payload(games=[[6], [6]], points=["6", "5"], is_tiebreak=False)),
+            ("flagged regular game", score_payload(games=[[5], [5]], points=["6", "5"], is_tiebreak=True)),
+            ("tiebreak uses regular points", score_payload(games=[[6], [6]], points=["AD", "40"], is_tiebreak=True)),
+            ("tiebreak uses non-schema integers", score_payload(games=[[6], [6]], points=[6, 5], is_tiebreak=True)),
             ("nonfinite games", score_payload(games=[[math.nan], [1]])),
             ("fractional games", score_payload(games=[[2.5], [1]])),
             ("bad points", score_payload(points=["50", "15"])),
+            ("impossible advantage", score_payload(points=["AD", "0"])),
+            ("completed game not rolled", score_payload(games=[[6], [0]], points=["0", "0"])),
+            ("terminal match carries game", score_payload(sets=[2, 0], games=[[1], [0]], points=["0", "0"])),
+            ("completed tiebreak not rolled", score_payload(games=[[6], [6]], points=["7", "5"], is_tiebreak=True)),
             ("malformed games", score_payload(games=[2, 1])),
         )
         for name, payload in bad_cases:
@@ -140,6 +158,12 @@ class TennisTransitionTests(unittest.TestCase):
             ("advantage", tennis_score(points_a="40", points_b="40"), tennis_score(points_a="AD", points_b="40"), TransitionKind.ADJACENT_A),
             ("advantage lost", tennis_score(points_a="AD", points_b="40"), tennis_score(points_a="40", points_b="40"), TransitionKind.ADJACENT_B),
             ("set closes", tennis_score(games_a=5, points_a="40"), tennis_score(sets_a=1, server=PlayerSide.B), TransitionKind.ADJACENT_A),
+            (
+                "game enters tiebreak",
+                tennis_score(games_a=6, games_b=5, points_b="40", server=PlayerSide.B),
+                tennis_score(games_a=6, games_b=6, points_a="TB:0", points_b="TB:0", server=PlayerSide.A),
+                TransitionKind.ADJACENT_B,
+            ),
         )
         for name, previous_score, current_score, expected in cases:
             with self.subTest(name=name):
@@ -156,8 +180,10 @@ class TennisTransitionTests(unittest.TestCase):
             ("duplicate", tennis_score(points_a="15"), tennis_score(points_a="15"), TransitionKind.DUPLICATE),
             ("hidden deuce loop", tennis_score(points_a="40", points_b="40"), tennis_score(points_a="40", points_b="40"), TransitionKind.DUPLICATE),
             ("skipped points", tennis_score(), tennis_score(points_a="30"), TransitionKind.GAP),
-            ("tiebreak is not one point", tennis_score(games_a=6, games_b=6), tennis_score(sets_a=1, server=PlayerSide.B), TransitionKind.GAP),
+            ("multi-point gap", tennis_score(points_a="15"), tennis_score(points_a="40", points_b="30"), TransitionKind.GAP),
+            ("unflagged tiebreak state", tennis_score(games_a=6, games_b=6), tennis_score(sets_a=1, server=PlayerSide.B), TransitionKind.INVALID),
             ("correction", tennis_score(points_a="30"), tennis_score(points_a="15"), TransitionKind.CORRECTION),
+            ("multi-step correction", tennis_score(points_a="40", points_b="30"), tennis_score(points_a="15"), TransitionKind.CORRECTION),
         )
         for name, previous_score, current_score, expected in cases:
             with self.subTest(name=name):
@@ -183,6 +209,60 @@ class TennisTransitionTests(unittest.TestCase):
         result = classify_transition(snapshot(close), snapshot(next_set, provider_seconds=1, received_seconds=1))
         self.assertEqual(result.kind, TransitionKind.ADJACENT_A)
         self.assertEqual(result.point_winner, PlayerSide.A)
+
+    def test_only_legal_regular_point_pairs_can_have_successors(self) -> None:
+        """Syntactically valid but impossible advantage pairs must never be actionable."""
+        legal_pairs = (
+            ("0", "0"), ("0", "15"), ("0", "30"), ("0", "40"),
+            ("15", "0"), ("15", "15"), ("15", "30"), ("15", "40"),
+            ("30", "0"), ("30", "15"), ("30", "30"), ("30", "40"),
+            ("40", "0"), ("40", "15"), ("40", "30"), ("40", "40"),
+            ("AD", "40"), ("40", "AD"),
+        )
+        for points_a, points_b in legal_pairs:
+            with self.subTest(points=(points_a, points_b)):
+                self.assertEqual(len(legal_successors(tennis_score(points_a=points_a, points_b=points_b))), 2)
+        invalid_pairs = (
+            ("AD", "0"), ("AD", "15"), ("AD", "30"), ("AD", "AD"),
+            ("0", "AD"), ("15", "AD"), ("30", "AD"),
+        )
+        for points_a, points_b in invalid_pairs:
+            with self.subTest(points=(points_a, points_b)):
+                impossible = tennis_score(points_a=points_a, points_b=points_b)
+                self.assertEqual(legal_successors(impossible), ())
+                result = classify_transition(
+                    snapshot(impossible),
+                    snapshot(tennis_score(), provider_seconds=1, received_seconds=1),
+                )
+                self.assertEqual(result.kind, TransitionKind.INVALID)
+
+    def test_terminal_game_set_and_tiebreak_states_are_validated_before_classification(self) -> None:
+        """A torn terminal snapshot cannot become the source of an adjacent point label."""
+        impossible_states = (
+            tennis_score(games_a=6, games_b=0),
+            tennis_score(games_a=6, games_b=4),
+            tennis_score(games_a=6, games_b=6),
+            tennis_score(sets_a=2, games_a=1),
+            tennis_score(sets_a=2, points_a="15"),
+            tennis_score(games_a=5, games_b=5, points_a="TB:1", points_b="TB:0"),
+            tennis_score(games_a=6, games_b=6, points_a="TB:7", points_b="TB:5"),
+        )
+        for impossible in impossible_states:
+            with self.subTest(score=impossible):
+                self.assertEqual(legal_successors(impossible), ())
+                self.assertEqual(
+                    classify_transition(
+                        snapshot(impossible),
+                        snapshot(tennis_score(), provider_seconds=1, received_seconds=1),
+                    ).kind,
+                    TransitionKind.INVALID,
+                )
+        terminal = tennis_score(sets_a=2)
+        self.assertEqual(legal_successors(terminal), ())
+        self.assertEqual(
+            classify_transition(snapshot(terminal), snapshot(terminal, provider_seconds=1, received_seconds=1)).kind,
+            TransitionKind.DUPLICATE,
+        )
 
     def test_clock_regression_identity_change_and_impossible_score_are_non_actionable(self) -> None:
         """Ignoring source discontinuity could join score evidence from different realities."""

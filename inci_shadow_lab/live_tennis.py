@@ -62,8 +62,6 @@ def _nonnegative_int(value: object) -> int | None:
 
 
 def _point(value: object) -> str | None:
-    if type(value) is int:
-        value = str(value)
     if type(value) is not str:
         return None
     text = value.upper()
@@ -71,8 +69,6 @@ def _point(value: object) -> str | None:
 
 
 def _tiebreak_point(value: object) -> str | None:
-    if type(value) is int:
-        return f"TB:{value}" if value >= 0 else None
     if type(value) is not str or not value.isascii() or not value.isdecimal():
         return None
     if len(value) > 1 and value.startswith("0"):
@@ -83,7 +79,16 @@ def _tiebreak_point(value: object) -> str | None:
 def _qualifying(row: Mapping[str, object]) -> bool:
     if row.get("is_qualifying") is True or row.get("qualifying") is True:
         return True
-    return "qualif" in str(row.get("round") or "").casefold()
+    if "qualif" in str(row.get("round") or "").casefold():
+        return True
+    round_code = row.get("round_code")
+    if type(round_code) is not str:
+        return False
+    code = round_code.strip().upper()
+    return (
+        code in {"Q", "QUALIFYING", "QUALIFICATION", "QUALIFIER"}
+        or (code.startswith("Q") and code[1:].isdecimal())
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +211,7 @@ def normalize_score(
     )
     sets, games, points = row.get("sets"), row.get("games"), row.get("points")
     server = row.get("server")
+    is_tiebreak = row.get("is_tiebreak")
     if (
         provider_at is None
         or not isinstance(sets, (list, tuple))
@@ -216,6 +222,7 @@ def normalize_score(
         or len(points) != 2
         or type(server) is not int
         or server not in (1, 2)
+        or type(is_tiebreak) is not bool
     ):
         return None
     parsed_sets = tuple(_nonnegative_int(value) for value in sets)
@@ -226,9 +233,12 @@ def normalize_score(
     if len(games[0]) != len(games[1]):
         return None
     parsed_games = tuple(_nonnegative_int(row[-1]) for row in games)
-    tiebreak = parsed_games == (6, 6)
+    if parsed_games == (6, 6) and is_tiebreak is not True:
+        return None
+    if parsed_games != (6, 6) and is_tiebreak is not False:
+        return None
     parsed_points = tuple(
-        (_tiebreak_point(value) if tiebreak else _point(value))
+        (_tiebreak_point(value) if is_tiebreak else _point(value))
         for value in points
     )
     if None in parsed_games or None in parsed_points:
@@ -240,6 +250,10 @@ def normalize_score(
             points_a=parsed_points[0], points_b=parsed_points[1],
             server=PlayerSide.A if server == 1 else PlayerSide.B,
         )
+        from .tennis_transition import is_legal_score
+
+        if not is_legal_score(score):
+            return None
         return LiveTennisScore(match=match, score=score, provider_at=provider_at, received_at=received)
     except ValueError:
         return None
