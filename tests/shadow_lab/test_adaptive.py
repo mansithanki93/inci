@@ -144,6 +144,13 @@ class AdaptiveTrainingTests(unittest.TestCase):
             build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, bad),), terminal=terminal)
         with self.assertRaises(AdaptiveError):
             build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, transition),), terminal=replace(terminal, status=TerminalStatus.HALTED))
+        wrong_kind = replace(transition, kind=TransitionKind.ADJACENT_B)
+        with self.assertRaises(AdaptiveError):
+            build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, wrong_kind),), terminal=terminal)
+        with self.assertRaises(AdaptiveError):
+            build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, transition),), terminal=replace(terminal, ended_at=START + timedelta(seconds=20)))
+        with self.assertRaises(AdaptiveError):
+            build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, transition), (previous, current, transition)), terminal=terminal)
 
 
 if __name__ == "__main__":

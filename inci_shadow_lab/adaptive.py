@@ -266,10 +266,22 @@ def build_training_rows(*, artifact: AdaptiveArtifact, prematch_probability: Dec
     session = AdaptiveSession(artifact, prematch_probability=prematch_probability, started_at=started_at)
     rows: list[AdaptiveTrainingRow] = []
     previous_at: datetime | None = None
+    transition_ids: set[str] = set()
     for before, after, transition in evidence:
-        if type(transition) is not Transition or transition.kind not in {TransitionKind.ADJACENT_A, TransitionKind.ADJACENT_B} or before.match.match_id != terminal.match_id or after.match.match_id != terminal.match_id or transition.match_id != terminal.match_id or (previous_at is not None and before.received_at <= previous_at):
+        classification = classify_transition(before, after)
+        if (
+            type(transition) is not Transition
+            or transition.kind not in {TransitionKind.ADJACENT_A, TransitionKind.ADJACENT_B}
+            or classification.kind is not transition.kind
+            or transition.record_id in transition_ids
+            or before.match.match_id != terminal.match_id or after.match.match_id != terminal.match_id
+            or transition.match_id != terminal.match_id or transition.occurred_at != after.received_at
+            or terminal.ended_at <= after.received_at
+            or (previous_at is not None and before.received_at <= previous_at)
+        ):
             raise AdaptiveError("training_transition_invalid")
         prediction = session.predict(before, after)
         rows.append(AdaptiveTrainingRow(terminal.match_id, artifact.artifact_digest, transition.record_id, tuple(value for _, value in prediction.features), 1 if terminal.result is PlayerSide.A else 0, prediction.point_winner))
         previous_at = after.received_at
+        transition_ids.add(transition.record_id)
     return tuple(rows)
