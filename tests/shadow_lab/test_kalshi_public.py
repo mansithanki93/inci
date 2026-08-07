@@ -73,6 +73,7 @@ def market_payload(
     status: str = "active",
     result: str | None = None,
     settlement_value: str | None = None,
+    settlement_value_cents: int | None = None,
     settlement_ts: str | None = None,
 ) -> dict[str, object]:
     market: dict[str, object] = {
@@ -85,6 +86,8 @@ def market_payload(
         market["result"] = result
     if settlement_value is not None:
         market["settlement_value_dollars"] = settlement_value
+    if settlement_value_cents is not None:
+        market["settlement_value"] = settlement_value_cents
     if settlement_ts is not None:
         market["settlement_ts"] = settlement_ts
     return {"market": market}
@@ -157,13 +160,46 @@ class KalshiPublicTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(KalshiPublicResponseError, "kalshi_public_ticker_mismatch"):
             rejected.get_orderbook("KXTENNIS-26AUG07-PLAYERA")
 
+    def test_enforces_current_fixed_point_types_precision_and_legacy_cent_wrapper_types(self) -> None:
+        """Off-schema precision or implicit numeric coercion must not become executable shadow depth."""
+        cases = (
+            ("fixed price integer", {"orderbook_fp": {"yes_dollars": [[41, "1.00"]], "no_dollars": []}}),
+            ("fixed price precision", {"orderbook_fp": {"yes_dollars": [["0.12345", "1.00"]], "no_dollars": []}}),
+            ("fixed quantity integer", {"orderbook_fp": {"yes_dollars": [["0.41", 1]], "no_dollars": []}}),
+            ("fixed quantity precision", {"orderbook_fp": {"yes_dollars": [["0.41", "1.234"]], "no_dollars": []}}),
+            ("legacy price string", {"orderbook": {"yes": [["41", 1]], "no": []}}),
+            ("legacy quantity string", {"orderbook": {"yes": [[41, "1"]], "no": []}}),
+            ("legacy boolean quantity", {"orderbook": {"yes": [[41, True]], "no": []}}),
+        )
+        for name, payload in cases:
+            with self.subTest(name=name):
+                client, _session = self.make_transport(FakeResponse(payload=payload))
+                with self.assertRaisesRegex(KalshiPublicResponseError, "kalshi_public_orderbook_level_invalid"):
+                    client.get_orderbook("KXTENNIS-26AUG07-PLAYERA")
+
+    def test_prefers_current_fixed_point_wrapper_only_when_retained_legacy_ladders_agree(self) -> None:
+        """Dual representations are usable only when they describe exactly the same provider depth."""
+        identical = {
+            "orderbook_fp": {
+                "yes_dollars": [["0.3000", "4.00"], ["0.4100", "3.00"]],
+                "no_dollars": [["0.3500", "6.00"]],
+            },
+            "orderbook": {
+                "yes": [[41, 3], [30, 4]],
+                "no": [[35, 6]],
+            },
+        }
+        client, _session = self.make_transport(FakeResponse(payload=identical))
+        self.assertEqual(client.get_orderbook("KXTENNIS-26AUG07-PLAYERA").bids[0].price, Decimal("0.41"))
+
+        inconsistent = {**identical, "orderbook": {"yes": [[40, 3], [30, 4]], "no": [[35, 6]]}}
+        rejected, _session = self.make_transport(FakeResponse(payload=inconsistent))
+        with self.assertRaisesRegex(KalshiPublicResponseError, "kalshi_public_orderbook_inconsistent"):
+            rejected.get_orderbook("KXTENNIS-26AUG07-PLAYERA")
+
     def test_rejects_ambiguous_malformed_duplicate_or_crossed_book_evidence(self) -> None:
         """Silently repairing malformed provider depth could create a fictitious executable paper fill."""
         cases = (
-            ("mixed", {
-                "orderbook_fp": {"yes_dollars": [], "no_dollars": []},
-                "orderbook": {"yes": [], "no": []},
-            }, "kalshi_public_orderbook_ambiguous"),
             ("duplicate", {
                 "orderbook_fp": {"yes_dollars": [["0.41", "1"], ["0.41", "2"]], "no_dollars": []},
             }, "kalshi_public_orderbook_duplicate_level"),
@@ -223,6 +259,21 @@ class KalshiPublicTransportTests(unittest.TestCase):
             SettlementState.VOID,
         )
 
+    def test_retains_determined_disputed_and_amended_revisions_as_unresolved(self) -> None:
+        """A lifecycle revision can retain prior settlement fields but is never an authoritative payout."""
+        for status in ("determined", "disputed", "amended"):
+            with self.subTest(status=status):
+                client, _session = self.make_transport(FakeResponse(payload=market_payload(
+                    status=status,
+                    result="yes",
+                    settlement_value="1.0000",
+                    settlement_value_cents=100,
+                    settlement_ts="2026-08-07T12:00:00Z",
+                )))
+                market = client.get_market("KXTENNIS-26AUG07-PLAYERA")
+                self.assertEqual(market.settlement.state, SettlementState.UNRESOLVED)
+                self.assertEqual(market.settlement.settled_at, NOW)
+
     def test_rejects_unknown_or_inconsistent_market_lifecycle_and_settlement_evidence(self) -> None:
         """A changed lifecycle/result schema must remain unresolved rather than inventing a settlement label."""
         cases = (
@@ -254,6 +305,14 @@ class KalshiPublicTransportTests(unittest.TestCase):
             ("wrong market identity", market_payload(ticker="KXTENNIS-26AUG07-PLAYERB"), "kalshi_public_ticker_mismatch"),
             ("premature settlement timestamp", market_payload(
                 status="active", settlement_ts="2026-08-07T12:00:00Z",
+            ), "kalshi_public_settlement_invalid"),
+            ("inconsistent dollar and cents settlement values", market_payload(
+                status="finalized", result="yes", settlement_value="1.0000",
+                settlement_value_cents=0, settlement_ts="2026-08-07T12:00:00Z",
+            ), "kalshi_public_settlement_invalid"),
+            ("future settlement timestamp", market_payload(
+                status="finalized", result="yes", settlement_value="1.0000",
+                settlement_value_cents=100, settlement_ts="2026-08-07T12:00:01Z",
             ), "kalshi_public_settlement_invalid"),
         )
         for name, payload, expected in cases:

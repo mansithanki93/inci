@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from hashlib import sha256
 import json
+import re
 from typing import Any, Protocol
 from urllib.parse import quote
 
@@ -167,23 +168,24 @@ def _require_text(value: object, error: str) -> str:
     return value
 
 
-def _decimal(value: object, *, cents: bool = False) -> Decimal:
-    if type(value) not in {str, int} or isinstance(value, bool):
+def _fixed_decimal(value: object, *, maximum_places: int) -> Decimal:
+    """Parse a current V2 fixed-point string without coercing its schema."""
+    if type(value) is not str or re.fullmatch(r"\d+(?:\.\d+)?", value) is None:
         raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
     try:
-        parsed = Decimal(str(value))
+        parsed = Decimal(value)
     except InvalidOperation:
         raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid") from None
-    if not parsed.is_finite():
+    if not parsed.is_finite() or -parsed.as_tuple().exponent > maximum_places:
         raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
-    return parsed / Decimal("100") if cents else parsed
+    return parsed
 
 
-def _level(raw: object, *, cents: bool) -> BookLevel:
+def _fixed_level(raw: object) -> BookLevel:
     if type(raw) not in {list, tuple} or len(raw) != 2:
         raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
-    price = _decimal(raw[0], cents=cents)
-    quantity = _decimal(raw[1])
+    price = _fixed_decimal(raw[0], maximum_places=4)
+    quantity = _fixed_decimal(raw[1], maximum_places=2)
     if not Decimal("0") < price < _ONE or quantity <= 0:
         raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
     try:
@@ -192,32 +194,53 @@ def _level(raw: object, *, cents: bool) -> BookLevel:
         raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid") from None
 
 
-def _ladder(raw: object, *, cents: bool) -> tuple[BookLevel, ...]:
+def _legacy_level(raw: object) -> BookLevel:
+    if type(raw) not in {list, tuple} or len(raw) != 2:
+        raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
+    price_cents, quantity = raw
+    if type(price_cents) is not int or type(quantity) is not int:
+        raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
+    if not 1 <= price_cents <= 99 or quantity <= 0:
+        raise KalshiPublicResponseError("kalshi_public_orderbook_level_invalid")
+    return BookLevel(price=Decimal(price_cents) / Decimal("100"), quantity=Decimal(quantity))
+
+
+def _ladder(raw: object, *, level_parser: Callable[[object], BookLevel]) -> tuple[BookLevel, ...]:
     if type(raw) is not list:
         raise KalshiPublicResponseError("kalshi_public_orderbook_invalid")
-    levels = tuple(_level(level, cents=cents) for level in raw)
+    levels = tuple(level_parser(level) for level in raw)
     if len({level.price for level in levels}) != len(levels):
         raise KalshiPublicResponseError("kalshi_public_orderbook_duplicate_level")
     return levels
 
 
 def _orderbook_ladders(payload: Mapping[str, Any]) -> tuple[tuple[BookLevel, ...], tuple[BookLevel, ...]]:
-    fixed = payload.get("orderbook_fp")
-    legacy = payload.get("orderbook")
+    fixed: tuple[tuple[BookLevel, ...], tuple[BookLevel, ...]] | None = None
+    legacy: tuple[tuple[BookLevel, ...], tuple[BookLevel, ...]] | None = None
+    if "orderbook_fp" in payload:
+        fixed_raw = payload["orderbook_fp"]
+        if not isinstance(fixed_raw, Mapping) or set(fixed_raw) != {"yes_dollars", "no_dollars"}:
+            raise KalshiPublicResponseError("kalshi_public_orderbook_invalid")
+        fixed = (
+            _ladder(fixed_raw["yes_dollars"], level_parser=_fixed_level),
+            _ladder(fixed_raw["no_dollars"], level_parser=_fixed_level),
+        )
+    if "orderbook" in payload:
+        legacy_raw = payload["orderbook"]
+        if not isinstance(legacy_raw, Mapping) or set(legacy_raw) != {"yes", "no"}:
+            raise KalshiPublicResponseError("kalshi_public_orderbook_invalid")
+        legacy = (
+            _ladder(legacy_raw["yes"], level_parser=_legacy_level),
+            _ladder(legacy_raw["no"], level_parser=_legacy_level),
+        )
+    if fixed is None and legacy is None:
+        raise KalshiPublicResponseError("kalshi_public_orderbook_invalid")
     if fixed is not None and legacy is not None:
-        raise KalshiPublicResponseError("kalshi_public_orderbook_ambiguous")
-    if fixed is not None:
-        if not isinstance(fixed, Mapping):
-            raise KalshiPublicResponseError("kalshi_public_orderbook_invalid")
-        allowed = {"yes_dollars", "no_dollars"}
-        if not allowed.issubset(fixed):
-            raise KalshiPublicResponseError("kalshi_public_orderbook_invalid")
-        return _ladder(fixed["yes_dollars"], cents=False), _ladder(fixed["no_dollars"], cents=False)
-    if legacy is not None:
-        if not isinstance(legacy, Mapping) or not {"yes", "no"}.issubset(legacy):
-            raise KalshiPublicResponseError("kalshi_public_orderbook_invalid")
-        return _ladder(legacy["yes"], cents=True), _ladder(legacy["no"], cents=True)
-    raise KalshiPublicResponseError("kalshi_public_orderbook_invalid")
+        normalized_fixed = tuple(tuple(sorted(side, key=lambda level: level.price)) for side in fixed)
+        normalized_legacy = tuple(tuple(sorted(side, key=lambda level: level.price)) for side in legacy)
+        if normalized_fixed != normalized_legacy:
+            raise KalshiPublicResponseError("kalshi_public_orderbook_inconsistent")
+    return fixed if fixed is not None else legacy  # type: ignore[return-value]
 
 
 def _settled_at(value: object) -> datetime | None:
@@ -234,27 +257,51 @@ def _settled_at(value: object) -> datetime | None:
     return parsed.astimezone(_UTC)
 
 
-def _settlement(market: Mapping[str, Any], lifecycle: str) -> KalshiSettlement:
+def _settlement_value_dollars(value: object) -> Decimal:
+    if type(value) is not str or re.fullmatch(r"\d+(?:\.\d+)?", value) is None:
+        raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation:
+        raise KalshiPublicResponseError("kalshi_public_settlement_invalid") from None
+    if not parsed.is_finite() or not Decimal("0") <= parsed <= _ONE or -parsed.as_tuple().exponent > 4:
+        raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
+    return parsed
+
+
+def _settlement_value_cents(value: object) -> Decimal:
+    if type(value) is not int or not 0 <= value <= 100:
+        raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
+    return Decimal(value) / Decimal("100")
+
+
+def _settlement_values(market: Mapping[str, Any]) -> Decimal | None:
+    dollars = (
+        _settlement_value_dollars(market["settlement_value_dollars"])
+        if "settlement_value_dollars" in market else None
+    )
+    cents = (
+        _settlement_value_cents(market["settlement_value"])
+        if "settlement_value" in market else None
+    )
+    if dollars is not None and cents is not None and dollars != cents:
+        raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
+    return dollars if dollars is not None else cents
+
+
+def _settlement(market: Mapping[str, Any], lifecycle: str, captured_at: datetime) -> KalshiSettlement:
     result = market.get("result")
-    settlement_value = market.get("settlement_value_dollars")
-    value: Decimal | None = None
-    if settlement_value is not None:
-        try:
-            value = Decimal(str(settlement_value))
-        except (InvalidOperation, ValueError):
-            raise KalshiPublicResponseError("kalshi_public_settlement_invalid") from None
-        if not value.is_finite():
-            raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
+    value = _settlement_values(market)
     settled_at = _settled_at(market.get("settlement_ts"))
     if lifecycle != "finalized":
-        if settled_at is not None:
-            raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
         if result is not None and result not in {"yes", "no"}:
             raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
         if lifecycle in {"initialized", "inactive", "active", "closed"} and result is not None:
             raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
+        if settled_at is not None and lifecycle not in {"determined", "disputed", "amended"}:
+            raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
         return KalshiSettlement(SettlementState.UNRESOLVED, None, settled_at)
-    if value is None or settled_at is None:
+    if value is None or settled_at is None or settled_at > captured_at:
         raise KalshiPublicResponseError("kalshi_public_settlement_invalid")
     if result in {"void", "cancelled", "canceled"}:
         if value != 0:
@@ -298,7 +345,7 @@ class KalshiPublicTransport:
             raise KalshiPublicResponseError("kalshi_public_lifecycle_invalid")
         captured_at = _utc(self._clock())
         source_digest = sha256(raw).hexdigest()
-        settlement = _settlement(raw_market, lifecycle)
+        settlement = _settlement(raw_market, lifecycle, captured_at)
         identity = {
             "market_ticker": returned,
             "captured_at": captured_at,
