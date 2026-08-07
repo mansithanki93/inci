@@ -19,7 +19,7 @@ SOURCE_DIGEST = "a" * 64
 
 
 def binding() -> Binding:
-    return Binding.create(provider_id_namespace="live-tennis-v1", match_id="match-1", player_a_id="player-a", player_a_name="A", player_b_id="player-b", player_b_name="B", model_id_namespace="historical-csv-v1", model_player_a_id="player-a", model_player_b_id="player-b", tour="ATP", surface="HARD", scheduled_at=DECIDED_AT - timedelta(days=1), event_ticker="EVENT-1", player_a_ticker="PLAYER-A", player_b_ticker="PLAYER-B", reviewed_at=DECIDED_AT - timedelta(days=2), reviewed_by="reviewer")
+    return Binding.create(provider_id_namespace="livetennisapi:v1", match_id="match-1", player_a_id="player-a", player_a_name="A", player_b_id="player-b", player_b_name="B", model_id_namespace="historical-csv-v1", model_player_a_id="player-a", model_player_b_id="player-b", tour="ATP", surface="HARD", scheduled_at=DECIDED_AT - timedelta(days=1), event_ticker="EVENT-1", player_a_ticker="PLAYER-A", player_b_ticker="PLAYER-B", reviewed_at=DECIDED_AT - timedelta(days=2), reviewed_by="reviewer")
 
 
 def book(

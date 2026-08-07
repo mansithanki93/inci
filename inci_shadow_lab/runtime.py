@@ -98,6 +98,8 @@ class ShadowRuntime:
         self._validate_artifacts(prematch_artifact, adaptive_artifact, trade_value_artifact)
         if type(binding) is not Binding:
             raise RuntimeError("runtime_binding_invalid")
+        if binding.provider_id_namespace != "livetennisapi:v1":
+            raise RuntimeError("binding_provider_namespace_invalid")
         if binding.model_id_namespace != prematch_artifact.id_namespace:
             raise RuntimeError("binding_model_namespace_mismatch")
         self.store = store

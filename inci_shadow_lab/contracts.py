@@ -13,6 +13,7 @@ from .canonical import digest, record_id
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_NAMESPACE = re.compile(r"[a-z][a-z0-9-]*(?::v[1-9][0-9]*)?\Z")
 _POINTS = frozenset({"0", "15", "30", "40", "AD"})
 _TIEBREAK_POINT = re.compile(r"TB:(?:0|[1-9][0-9]*)\Z")
 
@@ -300,6 +301,10 @@ class Binding:
             raise ContractError("binding_scope_invalid")
         object.__setattr__(self, "scheduled_at", _require_utc(self.scheduled_at, "scheduled_at"))
         object.__setattr__(self, "reviewed_at", _require_utc(self.reviewed_at, "reviewed_at"))
+        if _NAMESPACE.fullmatch(self.provider_id_namespace) is None or _NAMESPACE.fullmatch(self.model_id_namespace) is None:
+            raise ContractError("binding_namespace_invalid")
+        if self.reviewed_at > self.scheduled_at:
+            raise ContractError("binding_review_after_scheduled_start")
         _require_digest(self.reviewed_digest, "reviewed_digest")
         payload = self._review_payload(
             self.provider_id_namespace, self.match_id, self.player_a_id, self.player_a_name,
