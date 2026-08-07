@@ -236,6 +236,7 @@ class ShadowRuntime:
             for fill in opportunity.fills:
                 self.store.append("derived_fills", fill)
             self._persist_broker_run(transition, books, opportunity)
+            self._persist_decision_context(transition, prediction.prediction_id, opportunity, books)
         except Exception:
             self._poisoned = True
             raise
@@ -396,6 +397,22 @@ class ShadowRuntime:
             "derived_broker_runs",
             {"record_id": record_id("paper_broker_run", payload), **payload},
         )
+
+    def _persist_decision_context(self, transition: Transition, prediction_id: str, opportunity: PaperOpportunity, books: tuple[Any, ...]) -> None:
+        """Pin only books observable no later than the transition decision."""
+        decision_books = tuple(
+            book.record_id for book in books
+            if book.market_ticker in {self._binding.player_a_ticker, self._binding.player_b_ticker}
+            and book.captured_at <= transition.occurred_at
+        )
+        payload = {
+            "match_id": transition.match_id, "transition_id": transition.record_id,
+            "prediction_id": prediction_id, "opportunity_id": opportunity.opportunity_id,
+            "decided_at": transition.occurred_at, "decision_book_ids": decision_books,
+            "artifact_digests": self._manifest.artifact_digests if self._manifest is not None else (),
+            "action_ids": tuple(action.record_id for action in opportunity.actions),
+        }
+        self.store.append("derived_decision_contexts", {"record_id": record_id("decision_context", payload), **payload})
 
     def _persist_raw_snapshot(self, snapshot: LiveTennisScore, raw_payload: object) -> ProviderObservation:
         if snapshot.provider_at is None:

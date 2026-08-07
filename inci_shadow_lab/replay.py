@@ -60,6 +60,7 @@ class ReplayVerifier:
             intents = tuple(store.records("derived_reconciliation_intents"))
             completions = tuple(store.records("derived_reconciliation_completions"))
             manifests = tuple(store.records("derived_match_manifests"))
+            decision_contexts = tuple(store.records("derived_decision_contexts"))
         raw_digests = {item["observation"]["raw_digest"] for item in raw}
         snapshots = {item["observation"]["raw_digest"]: self._snapshot(item) for item in raw}
         action_ids = {item["record_id"] for item in actions}
@@ -120,12 +121,36 @@ class ReplayVerifier:
                 raise ReplayError("artifact_digest_mismatch")
         self._recompute_prematch(manifests, artifacts, bindings)
         self._recompute_predictions(raw, manifests, artifacts, predictions)
+        self._verify_decision_contexts(decision_contexts, transitions, predictions, actions, books, manifests)
         groups: dict[str, set[str]] = {}
         for action in actions:
             groups.setdefault(action["opportunity_id"], set()).add(action["action"])
         if any(kinds != {"buy_a", "buy_b", "wait"} for kinds in groups.values()):
             raise ReplayError("opportunity_actions_invalid")
         return ReplaySummary(len(raw), len(transitions), len(actions), len(fills), len(horizon), len(settlement))
+
+    def _verify_decision_contexts(self, contexts, transitions, predictions, actions, books, manifests) -> None:
+        if not actions and not contexts:
+            return
+        transition_ids = {item["record_id"]: item for item in transitions}
+        prediction_ids = {item["record_id"] for item in predictions}
+        action_ids = {item["record_id"] for item in actions}
+        book_ids = {item["record_id"]: item for item in books}
+        expected_pins = manifests[0]["artifact_digests"] if len(manifests) == 1 else None
+        seen_actions: set[str] = set()
+        for row in contexts:
+            payload = {key: value for key, value in row.items() if key != "record_id"}
+            required = {"match_id", "transition_id", "prediction_id", "opportunity_id", "decided_at", "decision_book_ids", "artifact_digests", "action_ids"}
+            if set(payload) != required or row["record_id"] != record_id("decision_context", payload):
+                raise ReplayError("decision_context_invalid")
+            transition = transition_ids.get(payload["transition_id"])
+            if transition is None or payload["prediction_id"] not in prediction_ids or payload["decided_at"] != transition["occurred_at"] or payload["artifact_digests"] != expected_pins:
+                raise ReplayError("decision_context_source_invalid")
+            if any(value not in action_ids for value in payload["action_ids"]) or any(value not in book_ids or book_ids[value]["captured_at"] > payload["decided_at"] for value in payload["decision_book_ids"]):
+                raise ReplayError("decision_context_causality_invalid")
+            seen_actions.update(payload["action_ids"])
+        if seen_actions != action_ids:
+            raise ReplayError("decision_context_actions_missing")
 
     def _recompute_prematch(self, manifests, artifacts, bindings) -> None:
         if not manifests:

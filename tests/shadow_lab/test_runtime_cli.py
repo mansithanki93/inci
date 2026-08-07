@@ -86,6 +86,9 @@ class RuntimeCollectionTests(unittest.TestCase):
             self.assertEqual(len(tuple(runtime.store.records("derived_transitions"))), 1)
             self.assertEqual(len(tuple(runtime.store.records("derived_actions"))), 3)
             self.assertEqual(len(tuple(runtime.store.records("derived_fills"))), 2)
+            context = next(runtime.store.records("derived_decision_contexts"))
+            self.assertEqual(context["decided_at"], "2026-08-07T12:00:30.000000Z")
+            self.assertEqual(len(context["decision_book_ids"]), 2)
 
     def test_active_manifest_refuses_artifact_change_and_restart_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
