@@ -89,6 +89,10 @@ class AdaptiveArtifact:
             _decimal(value, f"coefficient_{index}")
         for index, value in enumerate(self.point_coefficients):
             _decimal(value, f"point_coefficient_{index}")
+        if self.training_kind == "bootstrap" and (self.source_digests or any(value != _ZERO for value in self.coefficients) or any(value != _ZERO for value in self.point_coefficients)):
+            raise AdaptiveError("bootstrap_artifact_not_neutral")
+        if self.training_kind == "trained" and not self.source_digests:
+            raise AdaptiveError("trained_artifact_source_missing")
         payload = {
             "artifact_version": self.artifact_version, "training_kind": self.training_kind,
             "claim_status": self.claim_status, "edge_claim": self.edge_claim, "cutoff": self.cutoff,
@@ -175,6 +179,17 @@ class AdaptiveSession:
     def require_artifact(self, artifact: AdaptiveArtifact) -> None:
         if type(artifact) is not AdaptiveArtifact or artifact.artifact_digest != self._artifact.artifact_digest:
             raise AdaptiveError("artifact_change_refused")
+
+    def rebase(self, snapshot: LiveTennisScore) -> None:
+        """Advance the trusted snapshot boundary without discarding online state."""
+        if type(snapshot) is not LiveTennisScore or snapshot.received_at < self._started:
+            raise AdaptiveError("rebase_snapshot_invalid")
+        if self._match_id is not None:
+            if snapshot.match.match_id != self._match_id or self._last_snapshot is None or snapshot.received_at <= self._last_snapshot.received_at:
+                raise AdaptiveError("rebase_chain_invalid")
+        self._match_id = snapshot.match.match_id
+        self._last_snapshot = snapshot
+        self._pre_states[snapshot] = self._state()
 
     def predict(self, previous: LiveTennisScore, current: LiveTennisScore) -> AdaptivePrediction:
         """Predict and update only under the pinned Decimal context."""

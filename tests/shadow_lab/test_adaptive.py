@@ -62,6 +62,12 @@ class AdaptiveSessionTests(unittest.TestCase):
         with self.assertRaises(AdaptiveError):
             AdaptiveSession(replace(value, artifact_digest="0" * 64), prematch_probability=Decimal("0.5"), started_at=START)
 
+    def test_artifact_rejects_non_neutral_bootstrap_and_source_less_training(self) -> None:
+        with self.assertRaises(AdaptiveError):
+            AdaptiveArtifact.create(cutoff=START - timedelta(days=1), source_digests=(), coefficients=(Decimal("1"),) + tuple(Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER[1:]), training_kind="bootstrap")
+        with self.assertRaises(AdaptiveError):
+            AdaptiveArtifact.create(cutoff=START - timedelta(days=1), source_digests=(), coefficients=tuple(Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER), training_kind="trained")
+
     def test_prediction_is_anchored_at_prematch_and_updates_accumulators_only_after_current_prediction(self) -> None:
         coefficients = [Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER]
         coefficients[ADAPTIVE_FEATURE_ORDER.index("point_winner_a")] = Decimal("1")
@@ -156,6 +162,17 @@ class AdaptiveSessionTests(unittest.TestCase):
             with self.assertRaises(AdaptiveError):
                 guarded.predict(*rejected)
         self.assertEqual(guarded.predict(current, next_score), wanted)
+
+    def test_rebase_preserves_accumulators_and_accepts_next_adjacent_transition(self) -> None:
+        session = AdaptiveSession(artifact(), prematch_probability=Decimal("0.6"), started_at=START)
+        before, current = live(score(), 0), live(score(points_a="40"), 30)
+        session.predict(before, current)
+        state = session._state()
+        duplicate = live(score(points_a="40"), 60)
+        session.rebase(duplicate)
+        self.assertEqual(session._state(), state)
+        prediction = session.predict(duplicate, live(score(points_a="40", points_b="30"), 90))
+        self.assertEqual(prediction.feature("recent_server_residual_a"), state[1] + state[2])
 
     def test_leverage_and_point_surprise_are_prepoint_and_not_match_win_baseline(self) -> None:
         neutral = AdaptiveSession(artifact(), prematch_probability=Decimal("0.2"), started_at=START).predict(live(score(points_a="15", points_b="15"), 0), live(score(points_a="30", points_b="15"), 30))

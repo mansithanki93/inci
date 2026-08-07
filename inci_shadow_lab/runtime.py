@@ -185,6 +185,8 @@ class ShadowRuntime:
             self._last[snapshot.match.match_id] = (snapshot, observation)
             return CollectionResult(observation, None, None)
         previous, previous_observation = prior
+        if snapshot == previous:
+            return CollectionResult(observation, None, None)
         classification = classify_transition(previous, snapshot)
         transition = self._transition(previous_observation, observation, snapshot.received_at, classification.kind)
         try:
@@ -193,7 +195,7 @@ class ShadowRuntime:
             self._poisoned = True
             raise
         if not classification.actionable:
-            self._sessions[snapshot.match.match_id] = AdaptiveSession(self._adaptive_artifact, prematch_probability=self._prematch_probability, started_at=snapshot.received_at)
+            self._sessions[snapshot.match.match_id].rebase(snapshot)
             self._last[snapshot.match.match_id] = (snapshot, observation)
             return CollectionResult(observation, transition, None)
         try:
@@ -355,7 +357,7 @@ class ShadowRuntime:
                 if classification.actionable:
                     session.predict(previous, current)
                 else:
-                    session = AdaptiveSession(self._adaptive_artifact, prematch_probability=prematch_probability, started_at=current.received_at)
+                    session.rebase(current)
             self._sessions[match.match_id] = session
             self._last[match.match_id] = snapshots[-1]
         self._restore_opportunities()

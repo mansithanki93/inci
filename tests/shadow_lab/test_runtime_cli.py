@@ -105,7 +105,7 @@ class RuntimeCollectionTests(unittest.TestCase):
             restarted.collect_once(snapshot("30", 60), raw_payload={"n": 2}, books=books(60))
             self.assertEqual(len(tuple(restarted.store.records("derived_actions"))), action_count + 3)
             from inci_shadow_lab.adaptive import AdaptiveArtifact
-            changed = AdaptiveArtifact.create(cutoff=START - timedelta(days=1), source_digests=(), coefficients=tuple(Decimal("1") for _ in artifacts()[1].coefficients))
+            changed = AdaptiveArtifact.create(cutoff=START - timedelta(days=1), source_digests=("f" * 64,), coefficients=tuple(Decimal("1") for _ in artifacts()[1].coefficients))
             with self.assertRaises(ValueError):
                 restarted.require_artifacts(artifacts()[0], changed, artifacts()[2])
 
@@ -192,14 +192,14 @@ class RuntimeCollectionTests(unittest.TestCase):
 
     def test_runtime_rejects_tampered_or_non_neutral_bootstrap_artifacts(self) -> None:
         from dataclasses import replace
-        from inci_shadow_lab.adaptive import AdaptiveArtifact
+        from inci_shadow_lab.adaptive import AdaptiveArtifact, AdaptiveError
         from inci_shadow_lab.runtime import RuntimeError, ShadowRuntime
         with tempfile.TemporaryDirectory() as directory:
             prematch, adaptive, trade_value = artifacts()
-            bad_bootstrap = AdaptiveArtifact.create(cutoff=START - timedelta(days=1), source_digests=(), coefficients=tuple(Decimal("1") for _ in adaptive.coefficients), training_kind="bootstrap")
-            for changed in ((prematch, bad_bootstrap, trade_value), (replace(prematch, artifact_digest="0" * 64), adaptive, trade_value)):
-                with self.subTest(changed=changed), self.assertRaises(RuntimeError):
-                    ShadowRuntime(store=JsonlStore(Path(directory) / str(len(changed))), binding=binding(), prematch_artifact=changed[0], adaptive_artifact=changed[1], trade_value_artifact=changed[2], broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None)
+            with self.assertRaises(AdaptiveError):
+                AdaptiveArtifact.create(cutoff=START - timedelta(days=1), source_digests=(), coefficients=tuple(Decimal("1") for _ in adaptive.coefficients), training_kind="bootstrap")
+            with self.assertRaises(RuntimeError):
+                ShadowRuntime(store=JsonlStore(Path(directory)), binding=binding(), prematch_artifact=replace(prematch, artifact_digest="0" * 64), adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None)
 
     def test_transport_collection_uses_monotonic_thirty_second_deadlines(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
