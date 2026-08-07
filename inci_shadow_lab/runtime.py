@@ -288,8 +288,9 @@ class ShadowRuntime:
         if terminal is not None:
             if type(terminal) is not Terminal or terminal.match_id != self._binding.match_id:
                 raise RuntimeError("terminal_invalid")
-        labels = tuple(label for opportunity in self._opportunities.values() for label in self._settlement_labeler.reconcile(actions=opportunity.actions, fills=opportunity.fills, markets=markets))
-        intent = self._reconciliation_intent("settlement", labels, (), markets, terminal)
+        admissible_markets = markets if self._settlement_pair_is_authoritative(markets, terminal) else ()
+        labels = tuple(label for opportunity in self._opportunities.values() for label in self._settlement_labeler.reconcile(actions=opportunity.actions, fills=opportunity.fills, markets=admissible_markets))
+        intent = self._reconciliation_intent("settlement", labels, (), admissible_markets, terminal)
         try:
             self.store.append("derived_reconciliation_intents", intent)
             if terminal is not None:
@@ -303,6 +304,32 @@ class ShadowRuntime:
         if terminal is not None:
             self._manifest = None
         return labels
+
+    def _settlement_pair_is_authoritative(self, markets: tuple[KalshiMarket, ...], terminal: Terminal | None) -> bool:
+        """Only a mutually consistent event pair can settle either paper leg."""
+        if type(markets) is not tuple or terminal is None or terminal.match_id != self._binding.match_id:
+            return False
+        if len(markets) != 2 or any(type(market) is not KalshiMarket for market in markets):
+            return False
+        by_ticker = {market.market_ticker: market for market in markets}
+        if set(by_ticker) != {self._binding.player_a_ticker, self._binding.player_b_ticker}:
+            return False
+        first, second = by_ticker[self._binding.player_a_ticker], by_ticker[self._binding.player_b_ticker]
+        if first.event_ticker != self._binding.event_ticker or second.event_ticker != self._binding.event_ticker:
+            return False
+        if first.settlement.state.name == "VOID" and second.settlement.state.name == "VOID":
+            return first.settlement.settled_at is not None and second.settlement.settled_at is not None
+        if terminal.status.name != "COMPLETED" or terminal.result is None:
+            return False
+        if first.settlement.state.name != "FINALIZED" or second.settlement.state.name != "FINALIZED":
+            return False
+        expected_a = Decimal("1") if terminal.result is PlayerSide.A else Decimal("0")
+        return (
+            first.settlement.yes_payout == expected_a
+            and second.settlement.yes_payout == Decimal("1") - expected_a
+            and first.settlement.settled_at is not None
+            and second.settlement.settled_at is not None
+        )
 
     def _reconciliation_intent(
         self,

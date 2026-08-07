@@ -208,6 +208,19 @@ class RuntimeCollectionTests(unittest.TestCase):
             self.assertEqual(len(settlement), 3)
             self.assertEqual(len(tuple(runtime.store.records("derived_settlement_labels"))), 3)
 
+    def test_contradictory_sibling_settlements_remain_unresolved(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = self.make_runtime(Path(directory))
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
+            runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
+            markets = (
+                KalshiMarket("market-a", "a-yes", "event-1", "finalized", START + timedelta(seconds=400), KalshiSettlement(SettlementState.FINALIZED, Decimal("1"), START + timedelta(seconds=390)), "d" * 64),
+                KalshiMarket("market-b", "b-yes", "event-1", "finalized", START + timedelta(seconds=400), KalshiSettlement(SettlementState.FINALIZED, Decimal("1"), START + timedelta(seconds=390)), "e" * 64),
+            )
+            labels = runtime.reconcile_settlement(markets=markets, terminal=Terminal("terminal-1", "match-1", START + timedelta(seconds=400), TerminalStatus.COMPLETED, PlayerSide.A))
+            self.assertEqual(tuple(label.status.value for label in labels), ("unresolved", "unresolved", "available"))
+
     def test_binding_mismatch_is_rejected_before_manifest(self) -> None:
         from inci_shadow_lab.runtime import RuntimeError, validate_binding
         bad = LiveTennisMatch("match-1", "atp", "wrong", "Wrong", "b", "B", 3, "live", "hard", START - timedelta(minutes=1))
