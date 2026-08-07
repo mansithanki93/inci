@@ -91,7 +91,7 @@ class ShadowRuntime:
         if type(prematch_artifact) is not PrematchArtifact or type(adaptive_artifact) is not AdaptiveArtifact or type(trade_value_artifact) is not TradeValueArtifact:
             raise RuntimeError("runtime_artifact_invalid")
         self._validate_artifacts(prematch_artifact, adaptive_artifact, trade_value_artifact)
-        validate_binding(binding, LiveTennisMatch(binding.match_id, "atp", binding.player_a_id, "A", binding.player_b_id, "B", 3, "live"))
+        validate_binding(binding, LiveTennisMatch(binding.match_id, "atp", binding.player_a_id, "A", binding.player_b_id, "B", 3, "live", "hard"))
         self.store = store
         self._binding = binding
         self._prematch_artifact = prematch_artifact
@@ -407,7 +407,7 @@ class ShadowRuntime:
             raise RuntimeError("active_match_prematch_change")
         manifest = MatchManifest(
             record_id=item["record_id"], match_id=item["match_id"],
-            started_at=self._parse_utc(item["started_at"]), binding_digest=item["binding_digest"], prematch_probability=Decimal(item["prematch_probability"]), artifact_digests=pins, surface=item.get("surface", "HARD"),
+            started_at=self._parse_utc(item["started_at"]), binding_digest=item["binding_digest"], prematch_probability=Decimal(item["prematch_probability"]), artifact_digests=pins, surface=item["surface"],
         )
         self._manifest = manifest
         self._prematch_probability = prematch_probability
@@ -472,7 +472,7 @@ class ShadowRuntime:
             stored_match, stored_observation = row["match"], row["observation"]
             match = LiveTennisMatch(
                 stored_match["match_id"], stored_match["tour"], stored_match["player_a_id"], stored_match["player_a_name"],
-                stored_match["player_b_id"], stored_match["player_b_name"], stored_match["best_of"], stored_match["status"], stored_match.get("surface", "hard"),
+                stored_match["player_b_id"], stored_match["player_b_name"], stored_match["best_of"], stored_match["status"], stored_match["surface"],
             )
             score_row = stored_observation["score"]
             score = Score(score_row["sets_a"], score_row["sets_b"], score_row["games_a"], score_row["games_b"], score_row["points_a"], score_row["points_b"], PlayerSide(score_row["server"]))

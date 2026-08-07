@@ -48,7 +48,7 @@ def observation(record_id_value: str = "obs-1") -> ProviderObservation:
 
 class ContractTests(unittest.TestCase):
     def test_match_manifest_pins_strict_frozen_prematch_probability(self) -> None:
-        values = dict(record_id="manifest-1", match_id="match-1", started_at=AT, binding_digest="a" * 64, artifact_digests=(("adaptive", "b" * 64), ("prematch", "c" * 64), ("trade_value", "d" * 64)))
+        values = dict(record_id="manifest-1", match_id="match-1", started_at=AT, binding_digest="a" * 64, artifact_digests=(("adaptive", "b" * 64), ("prematch", "c" * 64), ("trade_value", "d" * 64)), surface="HARD")
         with self.assertRaises(TypeError):
             MatchManifest(**values)  # type: ignore[call-arg]
         for probability in (Decimal("0"), Decimal("1"), Decimal("NaN")):
@@ -56,7 +56,7 @@ class ContractTests(unittest.TestCase):
                 MatchManifest(**values, prematch_probability=probability)
 
     def test_match_manifest_requires_sorted_complete_unique_artifact_pins(self) -> None:
-        base = dict(record_id="manifest-1", match_id="match-1", started_at=AT, binding_digest="a" * 64, prematch_probability=Decimal("0.5"))
+        base = dict(record_id="manifest-1", match_id="match-1", started_at=AT, binding_digest="a" * 64, prematch_probability=Decimal("0.5"), surface="HARD")
         invalid = (
             (("prematch", "c" * 64), ("adaptive", "b" * 64), ("trade_value", "d" * 64)),
             (("adaptive", "b" * 64), ("prematch", "c" * 64)),

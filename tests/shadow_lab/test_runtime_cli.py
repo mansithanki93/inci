@@ -23,7 +23,7 @@ START = datetime(2026, 8, 7, 12, tzinfo=UTC)
 
 
 def match() -> LiveTennisMatch:
-    return LiveTennisMatch("match-1", "atp", "a", "A", "b", "B", 3, "live")
+    return LiveTennisMatch("match-1", "atp", "a", "A", "b", "B", 3, "live", "hard")
 
 
 def binding() -> Binding:
@@ -210,7 +210,7 @@ class RuntimeCollectionTests(unittest.TestCase):
 
     def test_binding_mismatch_is_rejected_before_manifest(self) -> None:
         from inci_shadow_lab.runtime import RuntimeError, validate_binding
-        bad = LiveTennisMatch("match-1", "atp", "wrong", "Wrong", "b", "B", 3, "live")
+        bad = LiveTennisMatch("match-1", "atp", "wrong", "Wrong", "b", "B", 3, "live", "hard")
         with self.assertRaises(RuntimeError):
             validate_binding(binding(), bad)
 

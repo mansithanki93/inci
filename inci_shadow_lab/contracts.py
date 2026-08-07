@@ -504,7 +504,7 @@ class MatchManifest:
     binding_digest: str
     prematch_probability: Decimal
     artifact_digests: tuple[tuple[str, str], ...]
-    surface: str = "HARD"
+    surface: str
 
     def __post_init__(self) -> None:
         _require_text(self.record_id, "record_id")

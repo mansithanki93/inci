@@ -5,7 +5,7 @@ import math
 import unittest
 
 from inci_shadow_lab.contracts import PlayerSide, Score, TransitionKind
-from inci_shadow_lab.live_tennis import LiveTennisScore, normalize_match, normalize_score
+from inci_shadow_lab.live_tennis import LiveTennisMatch, LiveTennisScore, normalize_match, normalize_score
 from inci_shadow_lab.tennis_transition import classify_transition, legal_successors
 
 
@@ -149,6 +149,16 @@ class LiveTennisNormalizationTests(unittest.TestCase):
     def test_qualifying_policy_can_reject_an_otherwise_eligible_match(self) -> None:
         """Ignoring an operator qualifying policy could enroll an excluded competition."""
         self.assertIsNone(normalize_match(match_payload(), qualifying_policy=lambda _: False))
+
+    def test_direct_match_requires_supported_enrollment_and_surface_is_transition_identity(self) -> None:
+        with self.assertRaises(ValueError):
+            LiveTennisMatch("m", "atp", "a", "A", "b", "B", 3, "live", "carpet")
+        original = snapshot(tennis_score())
+        amended = LiveTennisScore(
+            LiveTennisMatch("match-123", "atp", "player-a", "Player A", "player-b", "Player B", 3, "live", "clay"),
+            original.score, original.provider_at + timedelta(seconds=1), original.received_at + timedelta(seconds=1),
+        )
+        self.assertEqual(classify_transition(original, amended).kind, TransitionKind.INVALID)
 
 
 class TennisTransitionTests(unittest.TestCase):

@@ -103,11 +103,22 @@ class LiveTennisMatch:
     player_b_name: str
     best_of: int
     status: str
-    surface: str = "hard"
+    surface: str
+
+    def __post_init__(self) -> None:
+        if (
+            any(type(value) is not str or not value.strip() for value in (self.match_id, self.player_a_id, self.player_a_name, self.player_b_id, self.player_b_name))
+            or self.player_a_id == self.player_b_id
+            or self.tour not in _ELIGIBLE_TOURS
+            or self.status not in _ELIGIBLE_STATUSES
+            or self.best_of != 3
+            or self.surface not in {"hard", "clay", "grass"}
+        ):
+            raise ValueError("live_tennis_match_invalid")
 
     @property
-    def identity(self) -> tuple[str, str, str, int]:
-        return (self.match_id, self.player_a_id, self.player_b_id, self.best_of)
+    def identity(self) -> tuple[str, str, str, str, str, int]:
+        return (self.match_id, self.tour, self.surface, self.player_a_id, self.player_b_id, self.best_of)
 
 
 @dataclass(frozen=True, slots=True)

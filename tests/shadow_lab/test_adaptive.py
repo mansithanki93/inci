@@ -23,7 +23,7 @@ START = datetime(2026, 8, 7, 12, 0, tzinfo=UTC)
 
 
 def match() -> LiveTennisMatch:
-    return LiveTennisMatch("m-1", "atp", "a", "A", "b", "B", 3, "live")
+    return LiveTennisMatch("m-1", "atp", "a", "A", "b", "B", 3, "live", "hard")
 
 
 def live(score: Score, seconds: int) -> LiveTennisScore:
@@ -31,7 +31,7 @@ def live(score: Score, seconds: int) -> LiveTennisScore:
 
 
 def _other_match(value: LiveTennisScore) -> LiveTennisScore:
-    return LiveTennisScore(LiveTennisMatch("m-2", "atp", "c", "C", "d", "D", 3, "live"), value.score, value.provider_at, value.received_at)
+    return LiveTennisScore(LiveTennisMatch("m-2", "atp", "c", "C", "d", "D", 3, "live", "hard"), value.score, value.provider_at, value.received_at)
 
 
 def observation(value: LiveTennisScore, raw_digest: str) -> ProviderObservation:
