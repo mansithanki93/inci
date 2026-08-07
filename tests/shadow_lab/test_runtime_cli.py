@@ -214,6 +214,18 @@ class RuntimeCollectionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             validate_binding(binding(), bad)
 
+    def test_late_collector_cannot_use_artifact_cut_after_scheduled_start(self) -> None:
+        from inci_shadow_lab.runtime import RuntimeError as ShadowRuntimeError, ShadowRuntime
+        late_cutoff = START - timedelta(seconds=30)
+        prematch = bootstrap_artifact(cutoff=late_cutoff, supported_players=(("ATP", "a"), ("ATP", "b")), supported_surfaces=("HARD",))
+        adaptive = bootstrap_adaptive_artifact(cutoff=late_cutoff)
+        trade_value = bootstrap_trade_value_artifact(cutoff=late_cutoff)
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = ShadowRuntime(store=JsonlStore(Path(directory)), binding=binding(), prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: START)
+            with self.assertRaises(ShadowRuntimeError):
+                runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.store.close()
+
     def test_runtime_rejects_tampered_or_non_neutral_bootstrap_artifacts(self) -> None:
         from dataclasses import replace
         from inci_shadow_lab.adaptive import AdaptiveArtifact, AdaptiveError
