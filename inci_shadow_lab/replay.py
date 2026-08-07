@@ -13,6 +13,7 @@ from .contracts import Action, ActionKind, Binding, BookLevel, Fill, FillOutcome
 from .kalshi_public import KalshiMarket, KalshiSettlement, SettlementState
 from .labels import HorizonLabeler, SettlementLabeler
 from .live_tennis import LiveTennisMatch, LiveTennisScore
+from .prematch import PlayerRating, PrematchArtifact, PrematchHyperparameters, TourModel, predict_prematch
 from .store import JsonlStore
 from .tennis_transition import classify_transition
 from fees import fee_usd
@@ -117,6 +118,7 @@ class ReplayVerifier:
             stored_digest = payload.pop("artifact_digest", None)
             if stored_digest != item["artifact_digest"] or digest(domains[item["kind"]], payload) != stored_digest:
                 raise ReplayError("artifact_digest_mismatch")
+        self._recompute_prematch(manifests, artifacts, bindings)
         self._recompute_predictions(raw, manifests, artifacts, predictions)
         groups: dict[str, set[str]] = {}
         for action in actions:
@@ -124,6 +126,36 @@ class ReplayVerifier:
         if any(kinds != {"buy_a", "buy_b", "wait"} for kinds in groups.values()):
             raise ReplayError("opportunity_actions_invalid")
         return ReplaySummary(len(raw), len(transitions), len(actions), len(fills), len(horizon), len(settlement))
+
+    def _recompute_prematch(self, manifests, artifacts, bindings) -> None:
+        if not manifests:
+            return
+        if len(bindings) != 1:
+            raise ReplayError("prematch_binding_missing")
+        try:
+            row = bindings[0]
+            binding = Binding(
+                row["record_id"], row["provider_id_namespace"], row["match_id"], row["player_a_name"],
+                row["event_ticker"], row["player_a_ticker"], row["player_b_ticker"], row["player_a_id"],
+                row["player_b_name"], row["player_b_id"], row["model_id_namespace"], row["model_player_a_id"],
+                row["model_player_b_id"], row["tour"], row["surface"], self._timestamp(row["scheduled_at"]),
+                self._timestamp(row["reviewed_at"]), row["reviewed_by"], row["reviewed_digest"],
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ReplayError("prematch_binding_invalid") from error
+        prematch_rows = {row["artifact_digest"]: row["artifact"] for row in artifacts if row["kind"] == "prematch"}
+        for manifest in manifests:
+            try:
+                pins = dict(manifest["artifact_digests"])
+                value = prematch_rows[pins["prematch"]]
+                artifact = PrematchArtifact(
+                    artifact_version=value["artifact_version"], training_kind=value["training_kind"], claim_status=value["claim_status"], edge_claim=value["edge_claim"], cutoff=self._timestamp(value["cutoff"]), cutoff_digest=value["cutoff_digest"], id_namespace=value["id_namespace"], schema_columns=tuple(value["schema_columns"]), schema_digest=value["schema_digest"], source_digests=tuple(value["source_digests"]), feature_order=tuple(value["feature_order"]), tour_models=tuple(TourModel(item["tour"], tuple(Decimal(coefficient) for coefficient in item["coefficients"]), Decimal(item["calibration_slope"]), Decimal(item["calibration_intercept"]), item["sample_count"], item["match_count"]) for item in value["tour_models"]), hyperparameters=PrematchHyperparameters(**{key: Decimal(item) if key not in {"recent_window_days", "max_inactivity_days", "logistic_iterations", "calibration_iterations"} else item for key, item in value["hyperparameters"].items()}), ratings=tuple(PlayerRating(item["tour"], item["player_id"], Decimal(item["overall"]), tuple((pair[0], Decimal(pair[1])) for pair in item["surface_ratings"]), None if item["last_match_at"] is None else self._timestamp(item["last_match_at"]), tuple(self._timestamp(item) for item in item["recent_match_times"])) for item in value["ratings"]), supported_tour_surfaces=tuple(tuple(item) for item in value["supported_tour_surfaces"]), sample_count=value["sample_count"], match_count=value["match_count"], artifact_digest=value["artifact_digest"])
+                started_at = self._timestamp(manifest["started_at"])
+                probability = predict_prematch(artifact, match_start=started_at, tour=binding.tour, surface=binding.surface, player_a_id=binding.model_player_a_id, player_b_id=binding.model_player_b_id)
+            except (KeyError, TypeError, ValueError) as error:
+                raise ReplayError("prematch_recomputation_invalid") from error
+            if binding.match_id != manifest["match_id"] or binding.scheduled_at != started_at or str(probability) != manifest["prematch_probability"]:
+                raise ReplayError("prematch_recomputation_mismatch")
 
     def _recompute_predictions(self, raw_rows, manifests, artifact_rows, prediction_rows) -> None:
         artifact_by_digest: dict[str, AdaptiveArtifact] = {}

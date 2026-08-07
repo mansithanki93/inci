@@ -128,6 +128,25 @@ class SyntheticEndToEndTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ReplayVerifier(root).verify()
 
+    def test_replay_recomputes_manifest_prematch_probability_from_binding_v2(self) -> None:
+        from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
+        from inci_shadow_lab.paper_broker import PaperBroker
+        from inci_shadow_lab.replay import ReplayVerifier
+        from inci_shadow_lab.runtime import ShadowRuntime
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prematch, adaptive, trade_value = artifacts()
+            runtime = ShadowRuntime(store=JsonlStore(root), binding=binding(), prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: snapshot("0", 0).received_at - timedelta(minutes=1))
+            runtime.start(match())
+            forged = dict(next(runtime.store.records("derived_match_manifests")))
+            forged["prematch_probability"] = "0.7"
+            payload = {key: value for key, value in forged.items() if key != "record_id"}
+            forged["record_id"] = record_id("match_manifest", payload)
+            runtime.store.append("derived_match_manifests", forged)
+            runtime.store.close()
+            with self.assertRaises(ValueError):
+                ReplayVerifier(root).verify()
+
     def test_replay_recomputes_horizon_and_final_settlement_labels(self) -> None:
         """A self-consistent forged label must not pass replay verification."""
         from inci_shadow_lab.kalshi_public import KalshiMarket, KalshiSettlement, SettlementState
