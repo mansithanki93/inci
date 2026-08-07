@@ -47,6 +47,11 @@ def validate_binding(binding: Binding, match: LiveTennisMatch) -> None:
         binding.match_id != match.match_id
         or binding.player_a_id != match.player_a_id
         or binding.player_b_id != match.player_b_id
+        or binding.player_a_name != match.player_a_name
+        or binding.player_b_name != match.player_b_name
+        or binding.tour != match.tour.upper()
+        or binding.surface != match.surface.upper()
+        or binding.scheduled_at != match.scheduled_at
         or match.player_a_id == match.player_b_id
         or match.best_of != 3
         or match.tour not in {"atp", "wta"}
@@ -93,6 +98,8 @@ class ShadowRuntime:
         self._validate_artifacts(prematch_artifact, adaptive_artifact, trade_value_artifact)
         if type(binding) is not Binding:
             raise RuntimeError("runtime_binding_invalid")
+        if binding.model_id_namespace != prematch_artifact.id_namespace:
+            raise RuntimeError("binding_model_namespace_mismatch")
         self.store = store
         self._binding = binding
         self._prematch_artifact = prematch_artifact
@@ -120,6 +127,8 @@ class ShadowRuntime:
             raise RuntimeError("runtime_artifact_invalid") from error
         if digest("prematch_artifact", _artifact_payload(prematch)) != prematch.artifact_digest:
             raise RuntimeError("prematch_artifact_digest_invalid")
+        if prematch.id_namespace != "historical-csv-v1":
+            raise RuntimeError("prematch_id_namespace_invalid")
         if adaptive.training_kind == "bootstrap" and (adaptive.source_digests or any(value != 0 for value in adaptive.coefficients) or any(value != 0 for value in adaptive.point_coefficients)):
             raise RuntimeError("adaptive_bootstrap_not_neutral")
         if prematch.training_kind == "bootstrap" and (
@@ -143,8 +152,8 @@ class ShadowRuntime:
                 match_start=match.scheduled_at,
                 tour=match.tour.upper(),
                 surface=match.surface.upper(),
-                player_a_id=match.player_a_id,
-                player_b_id=match.player_b_id,
+                player_a_id=self._binding.model_player_a_id,
+                player_b_id=self._binding.model_player_b_id,
             )
         except ValueError as error:
             raise RuntimeError("prematch_provenance_invalid") from error
@@ -195,7 +204,7 @@ class ShadowRuntime:
             raise
         prior = self._last.get(snapshot.match.match_id)
         if prior is None:
-            self._sessions[snapshot.match.match_id] = AdaptiveSession(self._adaptive_artifact, prematch_probability=self._prematch_probability, started_at=snapshot.received_at)
+            self._sessions[snapshot.match.match_id] = AdaptiveSession(self._adaptive_artifact, prematch_probability=self._prematch_probability, started_at=self._manifest.started_at)
             self._last[snapshot.match.match_id] = (snapshot, observation)
             return CollectionResult(observation, None, None)
         previous, previous_observation = prior
@@ -455,7 +464,7 @@ class ShadowRuntime:
             raise RuntimeError("match_already_terminal")
         snapshots = tuple(self._read_snapshot(row) for row in self.store.records("raw_score_observations") if row["observation"]["match_id"] == match.match_id)
         if snapshots:
-            session = AdaptiveSession(self._adaptive_artifact, prematch_probability=prematch_probability, started_at=snapshots[0][0].received_at)
+            session = AdaptiveSession(self._adaptive_artifact, prematch_probability=prematch_probability, started_at=manifest.started_at)
             for (previous, _), (current, _) in zip(snapshots, snapshots[1:], strict=False):
                 classification = classify_transition(previous, current)
                 if classification.actionable:

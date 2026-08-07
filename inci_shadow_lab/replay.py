@@ -154,6 +154,7 @@ class ReplayVerifier:
                 artifact = artifact_by_digest[pins["adaptive"]]
                 prematch = Decimal(manifest["prematch_probability"])
                 snapshots = snapshots_by_match.get(match_id, ())
+                started_at = self._timestamp(manifest["started_at"])
             except (KeyError, TypeError, ValueError) as error:
                 raise ReplayError("prediction_manifest_invalid") from error
             if type(match_id) is not str or match_id in seen_matches:
@@ -161,7 +162,7 @@ class ReplayVerifier:
             seen_matches.add(match_id)
             if not snapshots:
                 continue
-            session = AdaptiveSession(artifact, prematch_probability=prematch, started_at=snapshots[0].received_at)
+            session = AdaptiveSession(artifact, prematch_probability=prematch, started_at=started_at)
             for previous, current in zip(snapshots, snapshots[1:], strict=False):
                 classification = classify_transition(previous, current)
                 if classification.actionable:
@@ -186,7 +187,15 @@ class ReplayVerifier:
             raise ReplayError("replay_binding_or_config_missing")
         binding_row, config = bindings[0], configs[0]
         try:
-            binding = Binding(binding_row["record_id"], binding_row["match_id"], binding_row["event_ticker"], binding_row["player_a_ticker"], binding_row["player_b_ticker"], binding_row["player_a_id"], binding_row["player_b_id"], binding_row["reviewed_digest"])
+            binding = Binding(
+                binding_row["record_id"], binding_row["provider_id_namespace"], binding_row["match_id"],
+                binding_row["player_a_name"], binding_row["event_ticker"], binding_row["player_a_ticker"],
+                binding_row["player_b_ticker"], binding_row["player_a_id"], binding_row["player_b_name"],
+                binding_row["player_b_id"], binding_row["model_id_namespace"], binding_row["model_player_a_id"],
+                binding_row["model_player_b_id"], binding_row["tour"], binding_row["surface"],
+                self._timestamp(binding_row["scheduled_at"]), self._timestamp(binding_row["reviewed_at"]),
+                binding_row["reviewed_by"], binding_row["reviewed_digest"],
+            )
             captured = tuple(
                 MarketBook(row["record_id"], row["market_ticker"], self._timestamp(row["captured_at"]), tuple(BookLevel(Decimal(level["price"]), Decimal(level["quantity"])) for level in row["bids"]), tuple(BookLevel(Decimal(level["price"]), Decimal(level["quantity"])) for level in row["asks"]), row["raw_digest"])
                 for row in books

@@ -66,6 +66,7 @@ SURFACES = ("CLAY", "GRASS", "HARD")
 SCHEMA_VERSION = "normalized-prematch-csv-v1"
 ARTIFACT_VERSION = "prematch-artifact-v1"
 NO_EDGE_CLAIM = "NO_EDGE_CLAIM"
+ID_NAMESPACE = "historical-csv-v1"
 
 _UTC_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z$")
 _POSITIVE_INTEGER_PATTERN = re.compile(r"^[1-9][0-9]*$")
@@ -135,6 +136,7 @@ class HistoricalMatch:
 
 @dataclass(frozen=True, slots=True)
 class HistoricalDataset:
+    id_namespace: str
     columns: tuple[str, ...]
     schema_digest: str
     source_digest: str
@@ -229,6 +231,7 @@ class PrematchArtifact:
     edge_claim: bool
     cutoff: datetime
     cutoff_digest: str
+    id_namespace: str
     schema_columns: tuple[str, ...]
     schema_digest: str
     source_digests: tuple[str, ...]
@@ -315,6 +318,7 @@ def parse_historical_csv(raw: bytes) -> HistoricalDataset:
             **optional,
         ))
     return HistoricalDataset(
+        id_namespace=ID_NAMESPACE,
         columns=columns,
         schema_digest=_schema_digest(columns),
         source_digest=sha256(raw).hexdigest(),
@@ -466,6 +470,7 @@ def _artifact_payload(artifact: PrematchArtifact) -> dict[str, object]:
         "edge_claim": artifact.edge_claim,
         "cutoff": artifact.cutoff,
         "cutoff_digest": artifact.cutoff_digest,
+        "id_namespace": artifact.id_namespace,
         "schema_columns": artifact.schema_columns,
         "schema_digest": artifact.schema_digest,
         "source_digests": artifact.source_digests,
@@ -566,6 +571,7 @@ def _train_prematch_in_context(
         edge_claim=False,
         cutoff=cutoff_at,
         cutoff_digest=cutoff_digest,
+        id_namespace=dataset.id_namespace,
         schema_columns=dataset.columns,
         schema_digest=dataset.schema_digest,
         source_digests=(dataset.source_digest,),
@@ -623,6 +629,7 @@ def bootstrap_artifact(
         edge_claim=False,
         cutoff=cutoff_at,
         cutoff_digest=cutoff_digest,
+        id_namespace=ID_NAMESPACE,
         schema_columns=BASE_COLUMNS,
         schema_digest=_schema_digest(BASE_COLUMNS),
         source_digests=(),

@@ -27,7 +27,7 @@ def match() -> LiveTennisMatch:
 
 
 def binding() -> Binding:
-    return Binding("binding-1", "match-1", "event-1", "a-yes", "b-yes", "a", "b", "a" * 64)
+    return Binding.create(provider_id_namespace="live-tennis-v1", match_id="match-1", player_a_id="a", player_a_name="A", player_b_id="b", player_b_name="B", model_id_namespace="historical-csv-v1", model_player_a_id="a", model_player_b_id="b", tour="ATP", surface="HARD", scheduled_at=START - timedelta(minutes=1), event_ticker="event-1", player_a_ticker="a-yes", player_b_ticker="b-yes", reviewed_at=START - timedelta(days=2), reviewed_by="reviewer")
 
 
 def snapshot(points_a: str, seconds: int) -> LiveTennisScore:
@@ -248,7 +248,7 @@ class RuntimeCollectionTests(unittest.TestCase):
             runtime.start(match())
             prematch, adaptive, trade_value = artifacts()
             other = LiveTennisMatch("match-2", "atp", "a", "A", "b", "B", 3, "live", "hard", START - timedelta(minutes=1))
-            other_binding = Binding("binding-2", "match-2", "event-2", "a-yes-2", "b-yes-2", "a", "b", "b" * 64)
+            other_binding = Binding.create(provider_id_namespace="live-tennis-v1", match_id="match-2", player_a_id="a", player_a_name="A", player_b_id="b", player_b_name="B", model_id_namespace="historical-csv-v1", model_player_a_id="a", model_player_b_id="b", tour="ATP", surface="HARD", scheduled_at=START - timedelta(minutes=1), event_ticker="event-2", player_a_ticker="a-yes-2", player_b_ticker="b-yes-2", reviewed_at=START - timedelta(days=2), reviewed_by="reviewer")
             second = ShadowRuntime(store=JsonlStore(root), binding=other_binding, prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: START)
             with self.assertRaises(ShadowRuntimeError):
                 second.start(other)

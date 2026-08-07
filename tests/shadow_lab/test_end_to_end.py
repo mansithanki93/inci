@@ -212,7 +212,7 @@ class SyntheticEndToEndTests(unittest.TestCase):
         learned = train_models(dataset(), CONFIG).artifacts
         start = datetime(2026, 8, 8, tzinfo=timezone.utc)
         live_match = LiveTennisMatch("unseen-match", "atp", "unseen-a", "A", "unseen-b", "B", 3, "live", "hard", start - timedelta(minutes=1))
-        live_binding = Binding("unseen-binding", "unseen-match", "unseen-event", "unseen-a-yes", "unseen-b-yes", "unseen-a", "unseen-b", "f" * 64)
+        live_binding = Binding.create(provider_id_namespace="live-tennis-v1", match_id="unseen-match", player_a_id="unseen-a", player_a_name="A", player_b_id="unseen-b", player_b_name="B", model_id_namespace="historical-csv-v1", model_player_a_id="unseen-a", model_player_b_id="unseen-b", tour="ATP", surface="HARD", scheduled_at=start - timedelta(minutes=1), event_ticker="unseen-event", player_a_ticker="unseen-a-yes", player_b_ticker="unseen-b-yes", reviewed_at=start - timedelta(days=2), reviewed_by="reviewer")
         prematch = bootstrap_artifact(cutoff=start - timedelta(days=1), supported_players=(("ATP", "unseen-a"), ("ATP", "unseen-b")), supported_surfaces=("HARD",))
 
         def live_snapshot(points: str, seconds: int) -> LiveTennisScore:

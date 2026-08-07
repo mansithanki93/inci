@@ -9,6 +9,8 @@ from enum import Enum
 import re
 from typing import Any
 
+from .canonical import digest, record_id
+
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _POINTS = frozenset({"0", "15", "30", "40", "AD"})
@@ -230,20 +232,83 @@ class MarketBook:
 @dataclass(frozen=True, slots=True)
 class Binding:
     record_id: str
+    provider_id_namespace: str
     match_id: str
+    player_a_name: str
     event_ticker: str
     player_a_ticker: str
     player_b_ticker: str
     player_a_id: str
+    player_b_name: str
     player_b_id: str
+    model_id_namespace: str
+    model_player_a_id: str
+    model_player_b_id: str
+    tour: str
+    surface: str
+    scheduled_at: datetime
+    reviewed_at: datetime
+    reviewed_by: str
     reviewed_digest: str
 
+    @classmethod
+    def create(
+        cls, *, provider_id_namespace: str, match_id: str, player_a_id: str, player_a_name: str,
+        player_b_id: str, player_b_name: str, model_id_namespace: str, model_player_a_id: str,
+        model_player_b_id: str, tour: str, surface: str, scheduled_at: datetime, event_ticker: str,
+        player_a_ticker: str, player_b_ticker: str, reviewed_at: datetime, reviewed_by: str,
+    ) -> "Binding":
+        payload = cls._review_payload(
+            provider_id_namespace, match_id, player_a_id, player_a_name, player_b_id, player_b_name,
+            model_id_namespace, model_player_a_id, model_player_b_id, tour, surface, scheduled_at,
+            event_ticker, player_a_ticker, player_b_ticker, reviewed_at, reviewed_by,
+        )
+        reviewed_digest = digest("binding_review_v2", payload)
+        return cls(
+            record_id=record_id("binding_v2", payload), provider_id_namespace=provider_id_namespace,
+            match_id=match_id, player_a_id=player_a_id, player_a_name=player_a_name,
+            player_b_id=player_b_id, player_b_name=player_b_name, model_id_namespace=model_id_namespace,
+            model_player_a_id=model_player_a_id, model_player_b_id=model_player_b_id, tour=tour,
+            surface=surface, scheduled_at=scheduled_at, event_ticker=event_ticker,
+            player_a_ticker=player_a_ticker, player_b_ticker=player_b_ticker,
+            reviewed_at=reviewed_at, reviewed_by=reviewed_by, reviewed_digest=reviewed_digest,
+        )
+
+    @staticmethod
+    def _review_payload(
+        provider_id_namespace: object, match_id: object, player_a_id: object, player_a_name: object,
+        player_b_id: object, player_b_name: object, model_id_namespace: object, model_player_a_id: object,
+        model_player_b_id: object, tour: object, surface: object, scheduled_at: object, event_ticker: object,
+        player_a_ticker: object, player_b_ticker: object, reviewed_at: object, reviewed_by: object,
+    ) -> dict[str, object]:
+        return {
+            "version": "binding-v2", "provider_id_namespace": provider_id_namespace, "match_id": match_id,
+            "player_a_id": player_a_id, "player_a_name": player_a_name, "player_b_id": player_b_id,
+            "player_b_name": player_b_name, "model_id_namespace": model_id_namespace,
+            "model_player_a_id": model_player_a_id, "model_player_b_id": model_player_b_id,
+            "tour": tour, "surface": surface, "scheduled_at": scheduled_at, "event_ticker": event_ticker,
+            "player_a_ticker": player_a_ticker, "player_b_ticker": player_b_ticker,
+            "reviewed_at": reviewed_at, "reviewed_by": reviewed_by,
+        }
+
     def __post_init__(self) -> None:
-        for name in ("record_id", "match_id", "event_ticker", "player_a_ticker", "player_b_ticker", "player_a_id", "player_b_id"):
+        for name in ("record_id", "provider_id_namespace", "match_id", "event_ticker", "player_a_ticker", "player_b_ticker", "player_a_id", "player_a_name", "player_b_id", "player_b_name", "model_id_namespace", "model_player_a_id", "model_player_b_id", "reviewed_by"):
             _require_text(getattr(self, name), name)
-        if self.player_a_id == self.player_b_id or self.player_a_ticker == self.player_b_ticker:
+        if self.player_a_id == self.player_b_id or self.player_a_ticker == self.player_b_ticker or self.model_player_a_id == self.model_player_b_id:
             raise ContractError("binding_sides_not_distinct")
+        if self.tour not in {"ATP", "WTA"} or self.surface not in {"HARD", "CLAY", "GRASS"}:
+            raise ContractError("binding_scope_invalid")
+        object.__setattr__(self, "scheduled_at", _require_utc(self.scheduled_at, "scheduled_at"))
+        object.__setattr__(self, "reviewed_at", _require_utc(self.reviewed_at, "reviewed_at"))
         _require_digest(self.reviewed_digest, "reviewed_digest")
+        payload = self._review_payload(
+            self.provider_id_namespace, self.match_id, self.player_a_id, self.player_a_name,
+            self.player_b_id, self.player_b_name, self.model_id_namespace, self.model_player_a_id,
+            self.model_player_b_id, self.tour, self.surface, self.scheduled_at, self.event_ticker,
+            self.player_a_ticker, self.player_b_ticker, self.reviewed_at, self.reviewed_by,
+        )
+        if self.reviewed_digest != digest("binding_review_v2", payload) or self.record_id != record_id("binding_v2", payload):
+            raise ContractError("binding_review_invalid")
 
 
 @dataclass(frozen=True, slots=True)
