@@ -139,8 +139,10 @@ class AdaptiveTrainingRow:
             raise AdaptiveError("training_row_artifact_invalid")
         _decimal(self.prematch_probability, "training_row_prematch_probability", low=Decimal("1e-24"), high=_ONE - Decimal("1e-24"))
         _decimal(self.point_weight, "training_row_point_weight", low=_ZERO)
+        if self.point_weight <= _ZERO:
+            raise AdaptiveError("training_row_point_weight_invalid")
         _decimal(self.point_probability_a, "training_row_point_probability", low=Decimal("1e-24"), high=_ONE - Decimal("1e-24"))
-        if type(self.features) is not tuple or any(type(value) is not Decimal or not value.is_finite() for value in self.features) or type(self.label) is not int or self.label not in (0, 1) or not isinstance(self.point_winner, PlayerSide):
+        if type(self.features) is not tuple or len(self.features) != len(ADAPTIVE_FEATURE_ORDER) or any(type(value) is not Decimal or not value.is_finite() for value in self.features) or type(self.label) is not int or self.label not in (0, 1) or not isinstance(self.point_winner, PlayerSide):
             raise AdaptiveError("training_row_invalid")
 
 

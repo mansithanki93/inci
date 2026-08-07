@@ -165,6 +165,17 @@ class AdaptiveSessionTests(unittest.TestCase):
 
 
 class AdaptiveTrainingTests(unittest.TestCase):
+    def test_training_row_rejects_zero_weight_and_wrong_feature_width(self) -> None:
+        valid = dict(
+            match_id="m-1", artifact_digest="a" * 64, prematch_probability=Decimal("0.5"),
+            transition_id="transition-direct", features=tuple(Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER),
+            label=1, point_winner=PlayerSide.A, point_weight=Decimal("1"), point_probability_a=Decimal("0.5"),
+        )
+        from inci_shadow_lab.adaptive import AdaptiveTrainingRow
+        for values in ({**valid, "point_weight": Decimal("0")}, {**valid, "features": valid["features"][:-1]}):
+            with self.subTest(values=values), self.assertRaises(AdaptiveError):
+                AdaptiveTrainingRow(**values)
+
     def test_training_rows_accept_only_completed_adjacent_ordered_single_artifact_evidence(self) -> None:
         previous = live(score(points_a="30", points_b="15"), 0)
         current = live(score(points_a="40", points_b="15"), 30)
