@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from inci_shadow_lab.live_tennis_transport import (
@@ -42,13 +43,25 @@ class FakeResponse:
         *,
         headers: dict[str, str] | None = None,
         content: bytes = b'{"id":"match-7"}',
+        close_error: Exception | None = None,
+        iter_error: Exception | None = None,
     ) -> None:
         self.status_code = status_code
         self.headers = headers or {"Content-Type": "application/json; charset=utf-8"}
         self.content = content
+        self.close_calls = 0
+        self.close_error = close_error
+        self.iter_error = iter_error
 
     def iter_content(self, chunk_size: int) -> list[bytes]:
+        if self.iter_error is not None:
+            raise self.iter_error
         return [self.content[index:index + chunk_size] for index in range(0, len(self.content), chunk_size)]
+
+    def close(self) -> None:
+        self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
 
 
 class FakeSession:
@@ -160,6 +173,36 @@ class LiveTennisTransportTests(unittest.TestCase):
             self.assertEqual(client.quota_used(), 2)
             self.assertEqual(len(session.calls), 2)
 
+    def test_closes_streamed_responses_on_success_and_every_rejection_path(self) -> None:
+        """Leaving rejected streaming responses open would eventually exhaust the HTTP connection pool."""
+        cases = (
+            ("success", FakeResponse(), None),
+            ("redirect", FakeResponse(302), LiveTennisResponseError),
+            ("rate limited", FakeResponse(429), LiveTennisRateLimited),
+            ("content type", FakeResponse(headers={"Content-Type": "text/html"}), LiveTennisResponseError),
+            ("oversized", FakeResponse(content=b"x" * (MAX_RESPONSE_BYTES + 1)), LiveTennisResponseError),
+            ("read failure", FakeResponse(iter_error=RuntimeError("broken body")), LiveTennisResponseError),
+        )
+        for name, response, expected_error in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                client = self.make_transport(Path(directory), FakeSession([response]), FakeClock())
+                if expected_error is None:
+                    self.assertEqual(client.get_match("match-7"), {"id": "match-7"})
+                else:
+                    with self.assertRaises(expected_error):
+                        client.get_match("match-7")
+                self.assertEqual(response.close_calls, 1)
+
+    def test_response_close_errors_do_not_replace_or_expose_the_transport_result(self) -> None:
+        """A close error can carry third-party text and must not replace a safe provider failure."""
+        response = FakeResponse(429, close_error=RuntimeError(f"close failed {KEY}"))
+        with tempfile.TemporaryDirectory() as directory:
+            client = self.make_transport(Path(directory), FakeSession([response]), FakeClock())
+            with self.assertRaises(LiveTennisRateLimited) as raised:
+                client.get_match("match-7")
+            self.assertNotIn(KEY, str(raised.exception))
+            self.assertEqual(response.close_calls, 1)
+
     def test_response_access_failures_cannot_echo_the_key(self) -> None:
         """Letting a third-party response object's error escape could log the bearer credential."""
         class ExplodingResponse:
@@ -240,6 +283,39 @@ class LiveTennisTransportTests(unittest.TestCase):
                     self.assertNotIn("Authorization", text)
             restored.close()
 
+    def test_shared_ledger_reservation_is_atomic_across_clients_and_restart(self) -> None:
+        """Stale per-client counters could dispatch twice while persisting only one quota attempt."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_session, second_session = FakeSession(), FakeSession()
+            first = self.make_transport(root, first_session, FakeClock(), daily_budget=1)
+            second = self.make_transport(root, second_session, FakeClock(), daily_budget=1)
+            gate = threading.Barrier(2)
+            failures: list[Exception] = []
+
+            def request(client: LiveTennisTransport) -> None:
+                try:
+                    gate.wait()
+                    client.get_match("match-7")
+                except Exception as error:  # noqa: BLE001 - assertions inspect the public result
+                    failures.append(error)
+
+            threads = [threading.Thread(target=request, args=(client,)) for client in (first, second)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(len(first_session.calls) + len(second_session.calls), 1)
+            self.assertEqual(len(failures), 1)
+            self.assertIsInstance(failures[0], LiveTennisQuotaExceeded)
+            first.close()
+            second.close()
+            reopened = self.make_transport(root, FakeSession(), FakeClock(), daily_budget=1)
+            self.assertEqual(reopened.quota_used(), 1)
+            with self.assertRaises(LiveTennisQuotaExceeded):
+                reopened.get_match("match-7")
+            reopened.close()
+
     def test_api_key_comes_from_supported_environment_names(self) -> None:
         """Ignoring the documented environment names would silently disable authenticated collection."""
         with tempfile.TemporaryDirectory() as directory:
@@ -264,28 +340,47 @@ class LiveTennisTransportTests(unittest.TestCase):
 
 
 class LiveTennisPollerTests(unittest.TestCase):
-    def test_poller_uses_exactly_thirty_seconds_between_score_polls(self) -> None:
-        """A caller-configurable or shortened cadence could exhaust the reserved free-tier budget."""
-        class Transport:
+    def test_poller_sleeps_only_to_the_next_thirty_second_deadline(self) -> None:
+        """Sleeping thirty seconds after each request would drift poll starts by request duration."""
+        class MonotonicClock:
             def __init__(self) -> None:
+                self.value = 0.0
+
+            def __call__(self) -> float:
+                return self.value
+
+        class Transport:
+            def __init__(self, clock: MonotonicClock) -> None:
+                self.clock = clock
                 self.match_ids: list[str] = []
+                self.starts: list[float] = []
+                self.durations = [10.0, 5.0]
 
             def get_score(self, match_id: str) -> dict[str, str]:
                 self.match_ids.append(match_id)
+                self.starts.append(self.clock())
+                self.clock.value += self.durations.pop(0)
                 return {"id": match_id}
 
-        transport = Transport()
+        clock = MonotonicClock()
         sleeps: list[float] = []
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock.value += seconds
+
+        transport = Transport(clock)
         remaining = [False, False, True]
         poller = LiveTennisPoller(
             transport=transport,
             match_id="match-7",
-            sleep=sleeps.append,
+            sleep=sleep,
+            monotonic=clock,
         )
         poller.run(should_stop=lambda: remaining.pop(0))
         self.assertEqual(POLL_INTERVAL_S, 30)
         self.assertEqual(transport.match_ids, ["match-7", "match-7"])
-        self.assertEqual(sleeps, [30, 30])
+        self.assertEqual(transport.starts, [0.0, 30.0])
+        self.assertEqual(sleeps, [20.0, 25.0])
 
 
 if __name__ == "__main__":

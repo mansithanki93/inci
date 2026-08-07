@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any, Protocol
 from urllib.parse import quote
 
@@ -46,6 +49,8 @@ class _Response(Protocol):
     headers: Mapping[str, str]
 
     def iter_content(self, chunk_size: int) -> object: ...
+
+    def close(self) -> None: ...
 
 
 class _Session(Protocol):
@@ -111,10 +116,18 @@ def _content_length(headers: Mapping[str, str]) -> int | None:
     return None
 
 
+def _close_response(response: _Response) -> None:
+    """Release a streamed response without letting third-party error text escape."""
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
 class LiveTennisTransport:
     """The two allowlisted Live Tennis GET routes with durable attempt accounting."""
 
-    __slots__ = ("_api_key", "_clock", "_daily_budget", "_session", "_store", "_used_by_day")
+    __slots__ = ("_api_key", "_clock", "_daily_budget", "_ledger_root", "_lock_path", "_session")
 
     def __init__(
         self,
@@ -138,19 +151,36 @@ class LiveTennisTransport:
         self._clock = clock
         self._daily_budget = daily_budget
         self._session = session
-        self._store = JsonlStore(ledger_root)
-        self._used_by_day: dict[str, int] = {}
-        for row in self._store.records(_QUOTA_STREAM):
-            day = row.get("utc_day")
-            if type(day) is str:
-                self._used_by_day[day] = self._used_by_day.get(day, 0) + 1
+        self._ledger_root = Path(ledger_root)
+        with JsonlStore(self._ledger_root):
+            pass
+        self._lock_path = self._ledger_root / ".live_tennis_quota.lock"
 
     def close(self) -> None:
-        self._store.close()
+        """Match the transport lifecycle; quota stores are opened per reservation."""
+
+    @contextmanager
+    def _locked_ledger(self):
+        with self._lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                with JsonlStore(self._ledger_root) as ledger:
+                    yield ledger
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _used_for_day(ledger: JsonlStore, utc_day: str) -> int:
+        return sum(
+            1 for row in ledger.records(_QUOTA_STREAM)
+            if row.get("utc_day") == utc_day
+        )
 
     def quota_used(self) -> int:
         """Return the count already consumed for the clock's UTC provider day."""
-        return self._used_by_day.get(_utc(self._clock()).date().isoformat(), 0)
+        utc_day = _utc(self._clock()).date().isoformat()
+        with self._locked_ledger() as ledger:
+            return self._used_for_day(ledger, utc_day)
 
     def get_match(self, match_id: str) -> dict[str, Any]:
         """Fetch the current metadata snapshot for one provider match."""
@@ -169,19 +199,19 @@ class LiveTennisTransport:
     def _consume_attempt(self, route: str) -> None:
         attempted_at = _utc(self._clock())
         utc_day = attempted_at.date().isoformat()
-        count = self._used_by_day.get(utc_day, 0)
-        if count >= self._daily_budget:
-            raise LiveTennisQuotaExceeded("live_tennis_quota_exhausted")
-        sequence = count + 1
-        identity = {"sequence": sequence, "utc_day": utc_day}
-        self._store.append(_QUOTA_STREAM, {
-            "record_id": record_id("live_tennis_quota_attempt", identity),
-            "attempted_at": attempted_at,
-            "route": route,
-            "sequence": sequence,
-            "utc_day": utc_day,
-        })
-        self._used_by_day[utc_day] = sequence
+        with self._locked_ledger() as ledger:
+            count = self._used_for_day(ledger, utc_day)
+            if count >= self._daily_budget:
+                raise LiveTennisQuotaExceeded("live_tennis_quota_exhausted")
+            sequence = count + 1
+            identity = {"sequence": sequence, "utc_day": utc_day}
+            ledger.append(_QUOTA_STREAM, {
+                "record_id": record_id("live_tennis_quota_attempt", identity),
+                "attempted_at": attempted_at,
+                "route": route,
+                "sequence": sequence,
+                "utc_day": utc_day,
+            })
 
     def _get_json(self, path: str, *, route: str) -> dict[str, Any]:
         self._consume_attempt(route)
@@ -212,21 +242,23 @@ class LiveTennisTransport:
                 raise LiveTennisResponseError("live_tennis_content_type_invalid")
             body = _bounded_body(response)
             payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise LiveTennisResponseError("live_tennis_payload_invalid")
         except LiveTennisTransportError:
             raise
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise LiveTennisResponseError("live_tennis_json_invalid") from None
         except Exception:
             raise LiveTennisResponseError("live_tennis_response_invalid") from None
-        if not isinstance(payload, dict):
-            raise LiveTennisResponseError("live_tennis_payload_invalid")
+        finally:
+            _close_response(response)
         return payload
 
 
 class LiveTennisPoller:
     """Poll one score endpoint at the fixed FREE-tier cadence."""
 
-    __slots__ = ("_match_id", "_sleep", "_transport")
+    __slots__ = ("_match_id", "_monotonic", "_sleep", "_transport")
 
     def __init__(
         self,
@@ -234,15 +266,26 @@ class LiveTennisPoller:
         transport: LiveTennisTransport,
         match_id: str,
         sleep: Callable[[float], None],
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._transport = transport
         self._match_id = match_id
         self._sleep = sleep
+        self._monotonic = monotonic
 
     def poll_once(self) -> dict[str, Any]:
         return self._transport.get_score(self._match_id)
 
     def run(self, *, should_stop: Callable[[], bool]) -> None:
+        deadline = self._monotonic()
         while not should_stop():
+            now = self._monotonic()
+            if now < deadline:
+                self._sleep(deadline - now)
+                continue
             self.poll_once()
-            self._sleep(POLL_INTERVAL_S)
+            deadline += POLL_INTERVAL_S
+            completed_at = self._monotonic()
+            while deadline <= completed_at:
+                deadline += POLL_INTERVAL_S
+            self._sleep(deadline - completed_at)
