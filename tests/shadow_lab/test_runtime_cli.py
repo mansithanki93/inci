@@ -239,6 +239,20 @@ class RuntimeCollectionTests(unittest.TestCase):
                 runtime.start(match(), prematch_probability=Decimal("0.5"))
             runtime.store.close()
 
+    def test_store_refuses_a_second_match_manifest(self) -> None:
+        from inci_shadow_lab.runtime import RuntimeError as ShadowRuntimeError, ShadowRuntime
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = self.make_runtime(root)
+            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            prematch, adaptive, trade_value = artifacts()
+            other = LiveTennisMatch("match-2", "atp", "a", "A", "b", "B", 3, "live", "hard", START - timedelta(minutes=1))
+            other_binding = Binding("binding-2", "match-2", "event-2", "a-yes-2", "b-yes-2", "a", "b", "b" * 64)
+            second = ShadowRuntime(store=JsonlStore(root), binding=other_binding, prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: START)
+            with self.assertRaises(ShadowRuntimeError):
+                second.start(other, prematch_probability=Decimal("0.5"))
+            second.store.close()
+
     def test_runtime_rejects_tampered_or_non_neutral_bootstrap_artifacts(self) -> None:
         from dataclasses import replace
         from inci_shadow_lab.adaptive import AdaptiveArtifact, AdaptiveError

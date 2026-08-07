@@ -139,6 +139,8 @@ class ShadowRuntime:
         validate_binding(self._binding, match)
         if type(prematch_probability) is not Decimal or not prematch_probability.is_finite() or not Decimal("0") < prematch_probability < Decimal("1"):
             raise RuntimeError("prematch_probability_invalid")
+        if any(item["match_id"] != match.match_id for item in self.store.records("derived_match_manifests")):
+            raise RuntimeError("one_match_per_store_required")
         if self._manifest is None:
             restored = self._restore(match, prematch_probability)
             if restored is not None:
