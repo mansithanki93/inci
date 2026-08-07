@@ -1,0 +1,248 @@
+"""Narrow, credentialed GET transport for the Live Tennis FREE score API."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import quote
+
+from .canonical import record_id
+from .store import JsonlStore
+
+
+BASE_URL = "https://api.livetennisapi.com/api/public/v1"
+POLL_INTERVAL_S = 30
+REQUEST_TIMEOUT_S = 10.0
+MAX_RESPONSE_BYTES = 1_000_000
+FREE_DAILY_LIMIT = 1_000
+FREE_DAILY_RESERVE = 100
+DEFAULT_DAILY_BUDGET = FREE_DAILY_LIMIT - FREE_DAILY_RESERVE
+_QUOTA_STREAM = "raw_live_tennis_quota_attempts"
+_UTC = timezone.utc
+
+
+class LiveTennisTransportError(RuntimeError):
+    """A safe, non-secret-bearing transport failure."""
+
+
+class LiveTennisResponseError(LiveTennisTransportError):
+    """The provider response was not an accepted JSON snapshot."""
+
+
+class LiveTennisRateLimited(LiveTennisTransportError):
+    """The provider rejected an already-accounted request with HTTP 429."""
+
+
+class LiveTennisQuotaExceeded(LiveTennisTransportError):
+    """The local, durable free-tier collection cap is exhausted."""
+
+
+class _Response(Protocol):
+    status_code: int
+    headers: Mapping[str, str]
+
+    def iter_content(self, chunk_size: int) -> object: ...
+
+
+class _Session(Protocol):
+    def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout: float,
+        allow_redirects: bool,
+        stream: bool,
+    ) -> _Response: ...
+
+
+def _utc_now() -> datetime:
+    return datetime.now(_UTC)
+
+
+def _utc(value: object) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("live_tennis_clock_must_be_aware")
+    return value.astimezone(_UTC)
+
+
+def _content_type(headers: Mapping[str, str]) -> str | None:
+    for name, value in headers.items():
+        if str(name).casefold() == "content-type":
+            return str(value).split(";", 1)[0].strip().casefold()
+    return None
+
+
+def _bounded_body(response: _Response) -> bytes:
+    """Read a streamed provider response without allowing an unbounded body."""
+    content_length = _content_length(response.headers)
+    if content_length is not None and content_length > MAX_RESPONSE_BYTES:
+        raise LiveTennisResponseError("live_tennis_response_too_large")
+    body = bytearray()
+    try:
+        chunks = response.iter_content(64 * 1024)
+        for chunk in chunks:  # type: ignore[union-attr]
+            if not isinstance(chunk, bytes):
+                raise TypeError
+            body.extend(chunk)
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise LiveTennisResponseError("live_tennis_response_too_large")
+    except LiveTennisResponseError:
+        raise
+    except Exception:
+        raise LiveTennisResponseError("live_tennis_response_read_invalid") from None
+    return bytes(body)
+
+
+def _content_length(headers: Mapping[str, str]) -> int | None:
+    for name, value in headers.items():
+        if str(name).casefold() == "content-length":
+            try:
+                parsed = int(str(value))
+            except ValueError:
+                raise LiveTennisResponseError("live_tennis_content_length_invalid") from None
+            if parsed < 0:
+                raise LiveTennisResponseError("live_tennis_content_length_invalid")
+            return parsed
+    return None
+
+
+class LiveTennisTransport:
+    """The two allowlisted Live Tennis GET routes with durable attempt accounting."""
+
+    __slots__ = ("_api_key", "_clock", "_daily_budget", "_session", "_store", "_used_by_day")
+
+    def __init__(
+        self,
+        *,
+        session: _Session,
+        ledger_root: Path | str,
+        api_key: str | None = None,
+        clock: Callable[[], datetime] = _utc_now,
+        daily_budget: int = DEFAULT_DAILY_BUDGET,
+    ) -> None:
+        resolved_key = (
+            api_key
+            if api_key is not None
+            else os.environ.get("LIVETENNISAPI_KEY") or os.environ.get("LIVETENNIS_API_KEY")
+        )
+        if type(resolved_key) is not str or not resolved_key.strip():
+            raise ValueError("live_tennis_api_key_missing")
+        if type(daily_budget) is not int or isinstance(daily_budget, bool) or not 1 <= daily_budget <= DEFAULT_DAILY_BUDGET:
+            raise ValueError("live_tennis_daily_budget_invalid")
+        self._api_key = resolved_key.strip()
+        self._clock = clock
+        self._daily_budget = daily_budget
+        self._session = session
+        self._store = JsonlStore(ledger_root)
+        self._used_by_day: dict[str, int] = {}
+        for row in self._store.records(_QUOTA_STREAM):
+            day = row.get("utc_day")
+            if type(day) is str:
+                self._used_by_day[day] = self._used_by_day.get(day, 0) + 1
+
+    def close(self) -> None:
+        self._store.close()
+
+    def quota_used(self) -> int:
+        """Return the count already consumed for the clock's UTC provider day."""
+        return self._used_by_day.get(_utc(self._clock()).date().isoformat(), 0)
+
+    def get_match(self, match_id: str) -> dict[str, Any]:
+        """Fetch the current metadata snapshot for one provider match."""
+        return self._get_json(self._match_path(match_id), route="match")
+
+    def get_score(self, match_id: str) -> dict[str, Any]:
+        """Fetch the current score snapshot for one provider match."""
+        return self._get_json(f"{self._match_path(match_id)}/score", route="score")
+
+    @staticmethod
+    def _match_path(match_id: str) -> str:
+        if type(match_id) is not str or not match_id.strip():
+            raise ValueError("live_tennis_match_id_invalid")
+        return f"/matches/{quote(match_id.strip(), safe='')}"
+
+    def _consume_attempt(self, route: str) -> None:
+        attempted_at = _utc(self._clock())
+        utc_day = attempted_at.date().isoformat()
+        count = self._used_by_day.get(utc_day, 0)
+        if count >= self._daily_budget:
+            raise LiveTennisQuotaExceeded("live_tennis_quota_exhausted")
+        sequence = count + 1
+        identity = {"sequence": sequence, "utc_day": utc_day}
+        self._store.append(_QUOTA_STREAM, {
+            "record_id": record_id("live_tennis_quota_attempt", identity),
+            "attempted_at": attempted_at,
+            "route": route,
+            "sequence": sequence,
+            "utc_day": utc_day,
+        })
+        self._used_by_day[utc_day] = sequence
+
+    def _get_json(self, path: str, *, route: str) -> dict[str, Any]:
+        self._consume_attempt(route)
+        try:
+            response = self._session.get(
+                f"{BASE_URL}{path}",
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {self._api_key}",
+                    "User-Agent": "inci-shadow-lab/live-tennis",
+                },
+                timeout=REQUEST_TIMEOUT_S,
+                allow_redirects=False,
+                stream=True,
+            )
+        except Exception:
+            raise LiveTennisTransportError("live_tennis_network_error") from None
+        try:
+            status = getattr(response, "status_code", None)
+            if status == 429:
+                raise LiveTennisRateLimited("live_tennis_rate_limited")
+            if type(status) is not int or 300 <= status < 400:
+                raise LiveTennisResponseError("live_tennis_redirect_refused")
+            if status != 200:
+                raise LiveTennisResponseError("live_tennis_http_status_invalid")
+            headers = getattr(response, "headers", None)
+            if not isinstance(headers, Mapping) or _content_type(headers) != "application/json":
+                raise LiveTennisResponseError("live_tennis_content_type_invalid")
+            body = _bounded_body(response)
+            payload = json.loads(body.decode("utf-8"))
+        except LiveTennisTransportError:
+            raise
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise LiveTennisResponseError("live_tennis_json_invalid") from None
+        except Exception:
+            raise LiveTennisResponseError("live_tennis_response_invalid") from None
+        if not isinstance(payload, dict):
+            raise LiveTennisResponseError("live_tennis_payload_invalid")
+        return payload
+
+
+class LiveTennisPoller:
+    """Poll one score endpoint at the fixed FREE-tier cadence."""
+
+    __slots__ = ("_match_id", "_sleep", "_transport")
+
+    def __init__(
+        self,
+        *,
+        transport: LiveTennisTransport,
+        match_id: str,
+        sleep: Callable[[float], None],
+    ) -> None:
+        self._transport = transport
+        self._match_id = match_id
+        self._sleep = sleep
+
+    def poll_once(self) -> dict[str, Any]:
+        return self._transport.get_score(self._match_id)
+
+    def run(self, *, should_stop: Callable[[], bool]) -> None:
+        while not should_stop():
+            self.poll_once()
+            self._sleep(POLL_INTERVAL_S)
