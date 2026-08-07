@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 
 from fees import fee_usd
@@ -121,14 +121,19 @@ class _Evidence:
     def markets(markets: object, tickers: frozenset[str]) -> tuple[KalshiMarket, ...]:
         if type(markets) is not tuple:
             raise LabelError("markets_must_be_tuple")
-        seen: set[str] = set()
+        record_ids: set[str] = set()
+        previous: dict[str, datetime] = {}
         accepted: list[KalshiMarket] = []
         for item in markets:
             if not isinstance(item, KalshiMarket) or item.market_ticker not in tickers:
                 raise LabelError("market_invalid")
-            if item.market_ticker in seen:
+            if item.record_id in record_ids:
                 raise LabelError("market_duplicate")
-            seen.add(item.market_ticker)
+            record_ids.add(item.record_id)
+            prior = previous.get(item.market_ticker)
+            if prior is not None and item.captured_at <= prior:
+                raise LabelError("market_nonmonotonic")
+            previous[item.market_ticker] = item.captured_at
             accepted.append(item)
         return tuple(accepted)
 
@@ -164,7 +169,11 @@ class HorizonLabeler:
 
     def _wait(self, action: Action, horizon: int) -> HorizonLabel:
         target_at = action.decided_at + timedelta(seconds=horizon)
-        payload = {"action_id": action.record_id, "horizon_seconds": horizon, "status": LabelStatus.AVAILABLE, "reason": LabelReason.WAIT, "target_at": target_at}
+        payload = {
+            "action_id": action.record_id, "horizon_seconds": horizon, "status": LabelStatus.AVAILABLE,
+            "reason": LabelReason.WAIT, "target_at": target_at,
+            "max_lateness_ms": _milliseconds(self._max_lateness),
+        }
         return HorizonLabel(
             record_id=record_id("horizon_label", payload), action_id=action.record_id, market_ticker=None,
             horizon_seconds=horizon, status=LabelStatus.AVAILABLE, reason=LabelReason.WAIT,
@@ -188,7 +197,7 @@ class HorizonLabeler:
             return self._unpriced(action, fill, horizon, target_at, LabelStatus.NO_FILL, _fill_reason(fill.outcome))
         selected, reason = self._first_book(fill.market_ticker, books, target_at)
         if selected is None:
-            closed_market = self._closed(fill.market_ticker, markets)
+            closed_market = self._closed(fill.market_ticker, markets, target_at)
             if closed_market is not None:
                 reason = LabelReason.MARKET_CLOSED
             return self._unpriced(action, fill, horizon, target_at, LabelStatus.CENSORED, reason, closure_market=closed_market)
@@ -215,7 +224,7 @@ class HorizonLabeler:
         )
 
     def _first_book(
-        self, ticker: str, books: tuple[MarketBook, ...], target_at: object,
+        self, ticker: str, books: tuple[MarketBook, ...], target_at: datetime,
     ) -> tuple[MarketBook | None, LabelReason | None]:
         latest_at = target_at + self._max_lateness
         for item in books:
@@ -226,15 +235,25 @@ class HorizonLabeler:
             return item, None
         return None, LabelReason.CAPTURE_GAP
 
-    @staticmethod
-    def _closed(ticker: str, markets: tuple[KalshiMarket, ...]) -> KalshiMarket | None:
+    def _closed(self, ticker: str, markets: tuple[KalshiMarket, ...], target_at: datetime) -> KalshiMarket | None:
+        """Return only evidence which proves the market was closed by this target."""
+        latest_at = target_at + self._max_lateness
+        selected: KalshiMarket | None = None
         for item in markets:
-            if item.market_ticker == ticker and item.lifecycle in {"closed", "determined", "disputed", "amended"}:
-                return item
-        return None
+            if item.market_ticker != ticker or item.captured_at > latest_at:
+                continue
+            lifecycle_closed = item.lifecycle in {"closed", "determined", "disputed", "amended"} and item.captured_at <= target_at
+            settled_closed = (
+                item.settlement.state in {SettlementState.FINALIZED, SettlementState.VOID}
+                and item.settlement.settled_at is not None
+                and item.settlement.settled_at <= target_at
+            )
+            if lifecycle_closed or settled_closed:
+                selected = item
+        return selected
 
     def _unpriced(
-        self, action: Action, fill: Fill, horizon: int, target_at: object, status: LabelStatus,
+        self, action: Action, fill: Fill, horizon: int, target_at: datetime, status: LabelStatus,
         reason: LabelReason | None, source_book: MarketBook | None = None, closure_market: KalshiMarket | None = None,
     ) -> HorizonLabel:
         assert reason is not None
@@ -245,7 +264,7 @@ class HorizonLabeler:
         )
 
     def _record(
-        self, *, action: Action, fill: Fill, horizon: int, target_at: object, status: LabelStatus,
+        self, *, action: Action, fill: Fill, horizon: int, target_at: datetime, status: LabelStatus,
         reason: LabelReason, source_book: MarketBook | None, quantity: Decimal, residual_quantity: Decimal,
         sell_vwap: Decimal | None, sell_fee: Decimal | None, depth_walk: tuple[BookLevel, ...],
         realized_pnl: Decimal | None, net_pnl: Decimal | None, closure_market: KalshiMarket | None = None,

@@ -90,18 +90,20 @@ def book(
 
 def market(
     *,
+    record_id: str = "settlement-market",
     ticker: str = "PLAYER-A",
     lifecycle: str = "finalized",
     state: SettlementState = SettlementState.FINALIZED,
     payout: Decimal | None = Decimal("1"),
     settled_at: datetime | None = FILL_AT + timedelta(seconds=600),
+    captured_at: datetime = FILL_AT + timedelta(seconds=601),
 ) -> KalshiMarket:
     return KalshiMarket(
-        record_id="settlement-market",
+        record_id=record_id,
         market_ticker=ticker,
         event_ticker="EVENT-1",
         lifecycle=lifecycle,
-        captured_at=FILL_AT + timedelta(seconds=601),
+        captured_at=captured_at,
         settlement=KalshiSettlement(state=state, yes_payout=payout, settled_at=settled_at),
         source_digest=SETTLEMENT_DIGEST,
     )
@@ -163,7 +165,10 @@ class HorizonLabelerTests(unittest.TestCase):
         ))
         closed = self.labeler.label(
             actions=(action(),), fills=(fill(),), books=(),
-            markets=(market(lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None),),
+            markets=(market(
+                lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None,
+                captured_at=FILL_AT + timedelta(seconds=30),
+            ),),
         )
 
         self.assertEqual((missing[0].status.value, missing[0].reason.value, missing[0].net_pnl), ("censored", "capture_gap", None))
@@ -173,8 +178,56 @@ class HorizonLabelerTests(unittest.TestCase):
         self.assertEqual(
             (closed[0].closure_market_id, closed[0].closure_market_raw_digest,
              closed[0].closure_market_lifecycle, closed[0].closure_market_captured_at),
-            ("settlement-market", SETTLEMENT_DIGEST, "closed", FILL_AT + timedelta(seconds=601)),
+            ("settlement-market", SETTLEMENT_DIGEST, "closed", FILL_AT + timedelta(seconds=30)),
         )
+
+    def test_closure_evidence_must_be_known_by_the_horizon_and_may_have_lifecycle_revisions(self) -> None:
+        """A later closed snapshot cannot censor an earlier target, but an on-time revision can."""
+        future = self.labeler.label(
+            actions=(action(),), fills=(fill(),), books=(),
+            markets=(market(lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None),),
+        )
+        revised = self.labeler.label(
+            actions=(action(),), fills=(fill(),), books=(),
+            markets=(
+                market(
+                    record_id="market-active", lifecycle="active", state=SettlementState.UNRESOLVED,
+                    payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=20),
+                ),
+                market(
+                    record_id="market-closed", lifecycle="closed", state=SettlementState.UNRESOLVED,
+                    payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=30),
+                ),
+            ),
+        )
+
+        self.assertEqual((future[0].reason, future[0].closure_market_id), (LabelReason.CAPTURE_GAP, None))
+        self.assertEqual((revised[0].reason, revised[0].closure_market_id), (LabelReason.MARKET_CLOSED, "market-closed"))
+
+    def test_finalized_settlement_can_prove_causal_closure_and_market_stream_must_be_ordered(self) -> None:
+        """A final timestamp can prove closure by target, while reordered or duplicate snapshots are ambiguous."""
+        finalized = self.labeler.label(
+            actions=(action(),), fills=(fill(),), books=(),
+            markets=(market(
+                lifecycle="finalized", state=SettlementState.FINALIZED, payout=Decimal("1"),
+                settled_at=FILL_AT + timedelta(seconds=30), captured_at=FILL_AT + timedelta(seconds=35),
+            ),),
+        )
+        invalid_streams = (
+            (
+                market(record_id="market-later", lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=30)),
+                market(record_id="market-earlier", lifecycle="active", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=20)),
+            ),
+            (
+                market(record_id="market-duplicate", lifecycle="active", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=20)),
+                market(record_id="market-duplicate", lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=30)),
+            ),
+        )
+
+        self.assertEqual((finalized[0].reason, finalized[0].closure_market_id), (LabelReason.MARKET_CLOSED, "settlement-market"))
+        for markets in invalid_streams:
+            with self.subTest(markets=markets), self.assertRaises(LabelError):
+                self.labeler.label(actions=(action(),), fills=(fill(),), books=(), markets=markets)
 
     def test_no_fill_and_wait_do_not_create_a_fake_exit(self) -> None:
         """Converting an unfilled BUY or WAIT into a priced exit misstates action outcomes."""
@@ -223,6 +276,16 @@ class HorizonLabelerTests(unittest.TestCase):
         self.assertEqual(observed[0], observed[1])
         self.assertEqual(observed[1], observed[2])
         self.assertEqual(observed[0][1:], (Decimal("0.5200"), Decimal("0.0500")))
+
+    def test_wait_label_id_includes_the_lateness_window(self) -> None:
+        """Different persisted window evidence must not collide under one append-only record ID."""
+        short = HorizonLabeler(max_lateness=timedelta(seconds=1)).label(
+            actions=(action(ActionKind.WAIT),), fills=(), books=(),
+        )
+        long = HorizonLabeler(max_lateness=timedelta(seconds=99)).label(
+            actions=(action(ActionKind.WAIT),), fills=(), books=(),
+        )
+        self.assertNotEqual(short[0].record_id, long[0].record_id)
 
 
 class SettlementLabelerTests(unittest.TestCase):
