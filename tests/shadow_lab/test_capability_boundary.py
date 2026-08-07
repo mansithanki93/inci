@@ -19,6 +19,12 @@ FORBIDDEN_IMPORT_ROOTS = {
     "subprocess",
 }
 FORBIDDEN_NETWORK_METHODS = {"delete", "patch", "post", "put", "request"}
+FORBIDDEN_ORDER_NAMES = {
+    "cancel_order",
+    "create_order",
+    "kalshi_api_key",
+    "kalshi_private_key",
+}
 
 
 class CapabilityBoundaryTests(unittest.TestCase):
@@ -66,6 +72,27 @@ class CapabilityBoundaryTests(unittest.TestCase):
         }
         self.assertEqual(live_public, {"close", "get_match", "get_score", "quota_used"})
         self.assertEqual(kalshi_public, {"get_market", "get_orderbook"})
+
+    def test_package_contains_no_order_route_or_exchange_credential_surface(self) -> None:
+        violations: list[str] = []
+        for path in sorted(PACKAGE.glob("*.py")):
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(path))
+            for node in ast.walk(tree):
+                name = None
+                if isinstance(node, ast.Name):
+                    name = node.id.casefold()
+                elif isinstance(node, ast.Attribute):
+                    name = node.attr.casefold()
+                    if path.name not in NETWORK_MODULES and name == "_session":
+                        violations.append(f"{path.name}:{node.lineno}: transport session outside allowlist")
+                if name in FORBIDDEN_ORDER_NAMES:
+                    violations.append(f"{path.name}:{node.lineno}: {name}")
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    literal = node.value.casefold().strip()
+                    if literal.startswith(("/orders", "/portfolio")) or "/trade-api/v2/orders" in literal:
+                        violations.append(f"{path.name}:{node.lineno}: order-capable route literal")
+        self.assertEqual(violations, [])
 
     def test_operator_documentation_exists_and_is_linked(self) -> None:
         guide = ROOT / "docs" / "adaptive-shadow-lab.md"
