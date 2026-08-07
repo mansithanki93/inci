@@ -103,6 +103,8 @@ class AdaptiveSessionTests(unittest.TestCase):
 
         self.assertEqual(prediction.feature("conservation_returning_leader_low_pressure"), Decimal("1"))
         self.assertEqual(prediction.probability_a + mirrored.probability_a, Decimal("1"))
+        self.assertEqual((prediction.artifact_digest, mirrored.artifact_digest), (session._artifact.artifact_digest, session._artifact.artifact_digest))
+        self.assertEqual(tuple(value for _, value in mirrored.features), tuple(-value for _, value in prediction.features))
         self.assertEqual(session.mirrored_prediction(previous, current), mirrored)
         negative_artifact = artifact(coefficients=tuple(-value for value in coefficients))
         self.assertEqual(negative_artifact.coefficients[conservation], Decimal("-2"))
@@ -173,6 +175,8 @@ class AdaptiveTrainingTests(unittest.TestCase):
         self.assertEqual((rows[0].label, rows[0].point_winner), (1, PlayerSide.A))
         with self.assertRaises(AdaptiveError):
             build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, observation(previous, "d" * 64), current_observation, transition),), terminal=terminal)
+        with self.assertRaises(AdaptiveError):
+            build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, replace(before_observation, observed_at=START - timedelta(seconds=1)), current_observation, transition),), terminal=terminal)
         bad = Transition("gap", "m-1", "b" * 64, "c" * 64, START + timedelta(seconds=30), TransitionKind.GAP)
         with self.assertRaises(AdaptiveError):
             build_training_rows(artifact=artifact(), prematch_probability=Decimal("0.5"), started_at=START, evidence=((previous, current, bad),), terminal=terminal)

@@ -106,6 +106,7 @@ def bootstrap_adaptive_artifact(*, cutoff: datetime) -> AdaptiveArtifact:
 @dataclass(frozen=True, slots=True)
 class AdaptivePrediction:
     prediction_id: str
+    artifact_digest: str
     probability_a: Decimal
     delta: Decimal
     point_weight: Decimal
@@ -181,7 +182,7 @@ class AdaptiveSession:
             delta = +(probability - self._prematch)
         output = AdaptivePrediction(
             prediction_id=record_id("adaptive_prediction", {"artifact_digest": self._artifact.artifact_digest, "match_id": previous.match.match_id, "previous": previous, "current": current, "features": tuple(features.items()), "prematch": self._prematch, "point_probability": point_probability, "points": self._points, "break": self._break_a}),
-            probability_a=probability, delta=delta, point_weight=_weight(features, self._prematch), point_probability_a=point_probability, match_id=previous.match.match_id, prematch_probability=self._prematch, point_winner=classification.point_winner,
+            artifact_digest=self._artifact.artifact_digest, probability_a=probability, delta=delta, point_weight=_weight(features, self._prematch), point_probability_a=point_probability, match_id=previous.match.match_id, prematch_probability=self._prematch, point_winner=classification.point_winner,
             features=tuple(features.items()),
         )
         self._update_after(previous, current, classification.point_winner, point_probability, features)
@@ -196,7 +197,7 @@ class AdaptiveSession:
             if self._match_id is not None:
                 raise AdaptiveError("mirror_prestate_missing")
             state = self._state()
-        mirror = AdaptiveSession(_mirrored_artifact(self._artifact), prematch_probability=_ONE - self._prematch, started_at=self._started)
+        mirror = AdaptiveSession(self._artifact, prematch_probability=_ONE - self._prematch, started_at=self._started)
         break_a, recent_server, recent_return, consecutive, points, last_probability = state
         mirror._break_a = -break_a
         mirror._recent_server = -recent_return
@@ -235,7 +236,8 @@ class AdaptiveSession:
             "deciding_set": deciding,
             "break_point_a": pressure["break_a"], "game_point_a": pressure["game_a"],
             "tiebreak": orientation * pressure["tiebreak"], "late_set_a": Decimal((score.games_a >= 4) - (score.games_b >= 4)),
-            "recent_server_residual_a": self._recent_server, "recent_return_residual_a": self._recent_return,
+            "recent_server_residual_a": self._recent_server + self._recent_return,
+            "recent_return_residual_a": (_ONE if score.server is PlayerSide.A else -_ONE) * (self._recent_server - self._recent_return),
             "surprise_a": (_ONE if winner is PlayerSide.A else _ZERO) - _HALF,
             "elapsed_seconds_proxy": orientation * elapsed, "points_played_proxy": orientation * Decimal(self._points),
             "long_game_proxy": orientation if points_a + points_b >= 5 else _ZERO,
@@ -296,17 +298,6 @@ def _weight(features: dict[str, Decimal], prematch: Decimal = _HALF) -> Decimal:
     return _ONE + pressure * Decimal("0.5") + uncertainty * Decimal("0.1")
 
 
-def _mirrored_artifact(artifact: AdaptiveArtifact) -> AdaptiveArtifact:
-    """Swap server/return coefficients so asymmetric residual channels remain equivariant."""
-    server = ADAPTIVE_FEATURE_ORDER.index("recent_server_residual_a")
-    returning = ADAPTIVE_FEATURE_ORDER.index("recent_return_residual_a")
-    coefficients = list(artifact.coefficients)
-    coefficients[server], coefficients[returning] = coefficients[returning], coefficients[server]
-    point = list(artifact.point_coefficients)
-    point_server = POINT_FEATURE_ORDER.index("recent_server_residual_a")
-    point_return = POINT_FEATURE_ORDER.index("recent_return_residual_a")
-    point[point_server], point[point_return] = point[point_return], point[point_server]
-    return AdaptiveArtifact.create(cutoff=artifact.cutoff, source_digests=artifact.source_digests, coefficients=tuple(coefficients), point_coefficients=tuple(point), training_kind=artifact.training_kind)
 
 
 def _swap_score(value: object):
@@ -337,6 +328,7 @@ def build_training_rows(*, artifact: AdaptiveArtifact, prematch_probability: Dec
             or before_observation.match_id != before.match.match_id or after_observation.match_id != after.match.match_id
             or before_observation.score != before.score or after_observation.score != after.score
             or before_observation.received_at != before.received_at or after_observation.received_at != after.received_at
+            or before_observation.observed_at != before.provider_at or after_observation.observed_at != after.provider_at
             or not isinstance(transition, Transition)
             or transition.previous_observation_digest != before_observation.raw_digest
             or transition.current_observation_digest != after_observation.raw_digest
