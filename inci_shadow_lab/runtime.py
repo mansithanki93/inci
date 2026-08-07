@@ -15,7 +15,7 @@ from .kalshi_public import KalshiMarket
 from .labels import HorizonLabeler, SettlementLabeler
 from .live_tennis import LiveTennisMatch, LiveTennisScore
 from .paper_broker import PaperBroker, PaperOpportunity
-from .prematch import PrematchArtifact, _artifact_payload
+from .prematch import PrematchArtifact, _artifact_payload, predict_prematch
 from .store import JsonlStore
 from .tennis_transition import classify_transition
 from .training import TradeValueArtifact
@@ -135,10 +135,19 @@ class ShadowRuntime:
         if self._manifest is not None and (prematch.artifact_digest != self._prematch_artifact.artifact_digest or adaptive.artifact_digest != self._adaptive_artifact.artifact_digest or trade_value.artifact_digest != self._trade_value_artifact.artifact_digest):
             raise RuntimeError("active_match_artifact_change")
 
-    def start(self, match: LiveTennisMatch, *, prematch_probability: Decimal) -> MatchManifest:
+    def start(self, match: LiveTennisMatch) -> MatchManifest:
         validate_binding(self._binding, match)
-        if type(prematch_probability) is not Decimal or not prematch_probability.is_finite() or not Decimal("0") < prematch_probability < Decimal("1"):
-            raise RuntimeError("prematch_probability_invalid")
+        try:
+            prematch_probability = predict_prematch(
+                self._prematch_artifact,
+                match_start=match.scheduled_at,
+                tour=match.tour.upper(),
+                surface=match.surface.upper(),
+                player_a_id=match.player_a_id,
+                player_b_id=match.player_b_id,
+            )
+        except ValueError as error:
+            raise RuntimeError("prematch_provenance_invalid") from error
         if any(item["match_id"] != match.match_id for item in self.store.records("derived_match_manifests")):
             raise RuntimeError("one_match_per_store_required")
         if self._manifest is None:

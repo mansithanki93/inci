@@ -74,7 +74,8 @@ class RuntimeCollectionTests(unittest.TestCase):
     def test_binding_manifest_raw_before_derived_and_exact_poll_cadence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.make_runtime(Path(directory))
-            manifest = runtime.start(match(), prematch_probability=Decimal("0.5"))
+            manifest = runtime.start(match())
+            self.assertEqual(manifest.prematch_probability, Decimal("0.5"))
             self.assertEqual(dict(manifest.artifact_digests)["prematch"], artifacts()[0].artifact_digest)
             self.assertEqual(dict(manifest.artifact_digests)["trade_value"], artifacts()[2].artifact_digest)
             snapshots = iter((snapshot("0", 0), snapshot("15", 30)))
@@ -90,13 +91,13 @@ class RuntimeCollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime = self.make_runtime(root)
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
             runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
             action_count = len(tuple(runtime.store.records("derived_actions")))
             runtime.store.close()
             restarted = self.make_runtime(root)
-            restarted.start(match(), prematch_probability=Decimal("0.5"))
+            restarted.start(match())
             self.assertEqual(len(tuple(restarted.store.records("derived_match_manifests"))), 1)
             restarted.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
             self.assertEqual(len(tuple(restarted.store.records("derived_actions"))), action_count)
@@ -112,7 +113,7 @@ class RuntimeCollectionTests(unittest.TestCase):
     def test_nonactionable_transition_and_adaptive_prediction_are_durable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.make_runtime(Path(directory))
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
             runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
             runtime.collect_once(snapshot("15", 60), raw_payload={"n": 2}, books=books(60))
@@ -123,7 +124,7 @@ class RuntimeCollectionTests(unittest.TestCase):
     def test_gap_rebases_adaptive_chain_before_the_next_legal_point(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.make_runtime(Path(directory))
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
             runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
             runtime.collect_once(snapshot("40", 60), raw_payload={"n": 2}, books=books(60))
@@ -135,7 +136,7 @@ class RuntimeCollectionTests(unittest.TestCase):
     def test_duplicate_rebases_adaptive_chain_before_the_next_legal_point(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.make_runtime(Path(directory))
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
             runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
             runtime.collect_once(snapshot("15", 60), raw_payload={"n": 2}, books=books(60))
@@ -145,12 +146,12 @@ class RuntimeCollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime = self.make_runtime(root)
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
             runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
             runtime.store.close()
             restarted = self.make_runtime(root)
-            restarted.start(match(), prematch_probability=Decimal("0.5"))
+            restarted.start(match())
             self.assertEqual(len(restarted.label_horizons(books=books(60) + books(90) + books(330))), 9)
 
     def test_raw_failure_prevents_every_derived_record(self) -> None:
@@ -163,7 +164,7 @@ class RuntimeCollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = FailingRawStore(Path(directory))
             runtime = self.make_runtime(Path(directory), store=store)
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             with self.assertRaises(OSError):
                 runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
             self.assertEqual(tuple(store.records("derived_transitions")), ())
@@ -182,7 +183,7 @@ class RuntimeCollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime = self.make_runtime(root, store=FailingLabelStore(root))
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
             runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
             with self.assertRaises(OSError):
@@ -192,12 +193,12 @@ class RuntimeCollectionTests(unittest.TestCase):
             runtime.store.close()
             restarted = self.make_runtime(root)
             with self.assertRaises(ShadowRuntimeError):
-                restarted.start(match(), prematch_probability=Decimal("0.5"))
+                restarted.start(match())
 
     def test_horizons_and_final_settlement_are_persisted_for_all_three_actions(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.make_runtime(Path(directory))
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
             runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
             labels = runtime.label_horizons(books=books(60) + books(90) + books(330))
@@ -211,7 +212,7 @@ class RuntimeCollectionTests(unittest.TestCase):
     def test_contradictory_sibling_settlements_remain_unresolved(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.make_runtime(Path(directory))
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             runtime.collect_once(snapshot("0", 0), raw_payload={"n": 0}, books=books(0))
             runtime.collect_once(snapshot("15", 30), raw_payload={"n": 1}, books=books(30))
             markets = (
@@ -236,7 +237,7 @@ class RuntimeCollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             runtime = ShadowRuntime(store=JsonlStore(Path(directory)), binding=binding(), prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: START)
             with self.assertRaises(ShadowRuntimeError):
-                runtime.start(match(), prematch_probability=Decimal("0.5"))
+                runtime.start(match())
             runtime.store.close()
 
     def test_store_refuses_a_second_match_manifest(self) -> None:
@@ -244,13 +245,13 @@ class RuntimeCollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime = self.make_runtime(root)
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             prematch, adaptive, trade_value = artifacts()
             other = LiveTennisMatch("match-2", "atp", "a", "A", "b", "B", 3, "live", "hard", START - timedelta(minutes=1))
             other_binding = Binding("binding-2", "match-2", "event-2", "a-yes-2", "b-yes-2", "a", "b", "b" * 64)
             second = ShadowRuntime(store=JsonlStore(root), binding=other_binding, prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade_value, broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)), horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)), settlement_labeler=SettlementLabeler(), sleep=lambda _: None, clock=lambda: START)
             with self.assertRaises(ShadowRuntimeError):
-                second.start(other, prematch_probability=Decimal("0.5"))
+                second.start(other)
             second.store.close()
 
     def test_runtime_rejects_tampered_or_non_neutral_bootstrap_artifacts(self) -> None:
@@ -267,7 +268,7 @@ class RuntimeCollectionTests(unittest.TestCase):
     def test_transport_collection_uses_monotonic_thirty_second_deadlines(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.make_runtime(Path(directory))
-            runtime.start(match(), prematch_probability=Decimal("0.5"))
+            runtime.start(match())
             snapshots = iter((snapshot("0", 0), snapshot("15", 30)))
             calls: list[str] = []
             sleeps: list[float] = []
