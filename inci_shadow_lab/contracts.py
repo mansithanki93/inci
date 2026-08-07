@@ -504,6 +504,7 @@ class MatchManifest:
     binding_digest: str
     prematch_probability: Decimal
     artifact_digests: tuple[tuple[str, str], ...]
+    surface: str = "HARD"
 
     def __post_init__(self) -> None:
         _require_text(self.record_id, "record_id")
@@ -521,6 +522,8 @@ class MatchManifest:
             _require_digest(pair[1], "artifact_digest")
         if pairs != tuple(sorted(pairs)) or tuple(pair[0] for pair in pairs) != ("adaptive", "prematch", "trade_value"):
             raise ContractError("artifact_digests_invalid")
+        if self.surface not in {"HARD", "CLAY", "GRASS"}:
+            raise ContractError("manifest_surface_invalid")
 
 
 @dataclass(frozen=True, slots=True)

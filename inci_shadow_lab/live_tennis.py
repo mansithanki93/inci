@@ -103,6 +103,7 @@ class LiveTennisMatch:
     player_b_name: str
     best_of: int
     status: str
+    surface: str = "hard"
 
     @property
     def identity(self) -> tuple[str, str, str, int]:
@@ -142,11 +143,14 @@ def normalize_match(
     row = payload
     match_id = _identifier(row.get("id"))
     tour = row.get("tour")
+    surface = row.get("surface")
     status = row.get("status")
     if (
         match_id is None
         or type(tour) is not str
         or tour.casefold() not in _ELIGIBLE_TOURS
+        or type(surface) is not str
+        or surface.casefold() not in {"hard", "clay", "grass"}
         or type(status) is not str
         or status.casefold() not in _ELIGIBLE_STATUSES
         or row.get("is_doubles") is not False
@@ -181,6 +185,7 @@ def normalize_match(
         player_b_name=b_name,
         best_of=3,
         status=status.casefold(),
+        surface=surface.casefold(),
     )
 
 

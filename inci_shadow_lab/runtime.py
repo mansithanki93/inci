@@ -147,8 +147,9 @@ class ShadowRuntime:
             raise RuntimeError("artifact_cutoff_not_before_start")
         binding_digest = digest("binding_record", self._binding)
         pins = (("adaptive", self._adaptive_artifact.artifact_digest), ("prematch", self._prematch_artifact.artifact_digest), ("trade_value", self._trade_value_artifact.artifact_digest))
-        payload = {"match_id": match.match_id, "started_at": started_at, "binding_digest": binding_digest, "prematch_probability": prematch_probability, "artifact_digests": pins}
-        manifest = MatchManifest(record_id=record_id("match_manifest", payload), match_id=match.match_id, started_at=started_at, binding_digest=binding_digest, prematch_probability=prematch_probability, artifact_digests=pins)
+        surface = match.surface.upper()
+        payload = {"match_id": match.match_id, "started_at": started_at, "binding_digest": binding_digest, "prematch_probability": prematch_probability, "artifact_digests": pins, "surface": surface}
+        manifest = MatchManifest(record_id=record_id("match_manifest", payload), match_id=match.match_id, started_at=started_at, binding_digest=binding_digest, prematch_probability=prematch_probability, artifact_digests=pins, surface=surface)
         if self._manifest is not None:
             if self._manifest.match_id != match.match_id or self._manifest.artifact_digests != manifest.artifact_digests or self._manifest.binding_digest != manifest.binding_digest:
                 raise RuntimeError("active_match_manifest_change")
@@ -406,7 +407,7 @@ class ShadowRuntime:
             raise RuntimeError("active_match_prematch_change")
         manifest = MatchManifest(
             record_id=item["record_id"], match_id=item["match_id"],
-            started_at=self._parse_utc(item["started_at"]), binding_digest=item["binding_digest"], prematch_probability=Decimal(item["prematch_probability"]), artifact_digests=pins,
+            started_at=self._parse_utc(item["started_at"]), binding_digest=item["binding_digest"], prematch_probability=Decimal(item["prematch_probability"]), artifact_digests=pins, surface=item.get("surface", "HARD"),
         )
         self._manifest = manifest
         self._prematch_probability = prematch_probability
@@ -471,7 +472,7 @@ class ShadowRuntime:
             stored_match, stored_observation = row["match"], row["observation"]
             match = LiveTennisMatch(
                 stored_match["match_id"], stored_match["tour"], stored_match["player_a_id"], stored_match["player_a_name"],
-                stored_match["player_b_id"], stored_match["player_b_name"], stored_match["best_of"], stored_match["status"],
+                stored_match["player_b_id"], stored_match["player_b_name"], stored_match["best_of"], stored_match["status"], stored_match.get("surface", "hard"),
             )
             score_row = stored_observation["score"]
             score = Score(score_row["sets_a"], score_row["sets_b"], score_row["games_a"], score_row["games_b"], score_row["points_a"], score_row["points_b"], PlayerSide(score_row["server"]))

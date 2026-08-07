@@ -17,6 +17,7 @@ def match_payload(**overrides: object) -> dict[str, object]:
     payload: dict[str, object] = {
         "id": "match-123",
         "tour": "atp",
+        "surface": "hard",
         "status": "live",
         "is_doubles": False,
         "format": "BO3",
@@ -82,6 +83,8 @@ class LiveTennisNormalizationTests(unittest.TestCase):
             ("doubles", match_payload(is_doubles=True), False),
             ("itf", match_payload(tour="itf"), False),
             ("challenger", match_payload(tour="challenger"), False),
+            ("missing surface", match_payload(surface=None), False),
+            ("unsupported surface", match_payload(surface="carpet"), False),
             ("bo5", match_payload(format="BO5"), False),
             ("unknown format", match_payload(format="best of three"), False),
             ("missing player id", match_payload(players={"p1": {"name": "A"}, "p2": {"id": "b", "name": "B"}}), False),
@@ -100,6 +103,7 @@ class LiveTennisNormalizationTests(unittest.TestCase):
                     self.assertEqual(normalized.player_a_id, "player-a")
                     self.assertEqual(normalized.player_b_id, "player-b")
                     self.assertEqual(normalized.best_of, 3)
+                    self.assertEqual(normalized.surface, "hard")
 
     def test_score_normalization_preserves_clocks_and_rejects_bad_schema(self) -> None:
         """A permissive score parser could turn corrupt provider data into decisions."""
