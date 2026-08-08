@@ -1,0 +1,1085 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from io import StringIO
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from inci_shadow_lab.adaptive import bootstrap_adaptive_artifact
+from inci_shadow_lab.canonical import canonical_json
+from inci_shadow_lab.cli import main
+from inci_shadow_lab.contracts import Binding
+from inci_shadow_lab.prematch import bootstrap_artifact
+from inci_shadow_lab.training import bootstrap_trade_value_artifact
+
+
+UTC = timezone.utc
+START = datetime(2026, 8, 7, 12, tzinfo=UTC)
+
+
+def binding() -> Binding:
+    return Binding.create(
+        provider_id_namespace="livetennisapi:v1",
+        match_id="match-1",
+        player_a_id="a",
+        player_a_name="Player A",
+        player_b_id="b",
+        player_b_name="Player B",
+        model_id_namespace="historical-csv-v1",
+        model_player_a_id="a",
+        model_player_b_id="b",
+        tour="ATP",
+        surface="HARD",
+        scheduled_at=START,
+        event_ticker="EVENT-1",
+        player_a_ticker="A-YES",
+        player_b_ticker="B-YES",
+        reviewed_at=START - timedelta(days=1),
+        reviewed_by="operator",
+    )
+
+
+def match_payload(*, status: str = "live") -> dict[str, object]:
+    return {
+        "id": "match-1",
+        "tour": "atp",
+        "surface": "hard",
+        "scheduled_time": "2026-08-07T12:00:00Z",
+        "status": status,
+        "is_doubles": False,
+        "format": "BO3",
+        "players": {
+            "p1": {"id": "a", "name": "Player A"},
+            "p2": {"id": "b", "name": "Player B"},
+        },
+        "round": "Quarterfinal",
+        "round_code": "QF",
+    }
+
+
+class _Response:
+    status_code = 200
+    headers = {"Content-Type": "application/json"}
+
+    def __init__(self, payload: object) -> None:
+        self._body = json.dumps(payload).encode("utf-8")
+        self.closed = False
+
+    def iter_content(self, chunk_size: int):
+        del chunk_size
+        yield self._body
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _Session:
+    def __init__(self) -> None:
+        self.trust_env = True
+        self.closed = False
+
+    def get(self, *args, **kwargs):
+        del args, kwargs
+        return _Response({})
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _RouteSession:
+    def __init__(self, payloads: list[object]) -> None:
+        self.payloads = list(payloads)
+        self.urls: list[str] = []
+
+    def get(self, url: str, **kwargs):
+        del kwargs
+        self.urls.append(url)
+        if not self.payloads:
+            raise AssertionError("unexpected GET")
+        return _Response(self.payloads.pop(0))
+
+
+class _Time:
+    def __init__(self) -> None:
+        self.elapsed = 0.0
+        self.sleeps: list[float] = []
+
+    def clock(self) -> datetime:
+        return START + timedelta(seconds=60 + self.elapsed)
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.elapsed += seconds
+
+
+class _StepClock:
+    def __init__(self, value: datetime) -> None:
+        self.value = value
+
+    def __call__(self) -> datetime:
+        current = self.value
+        self.value += timedelta(microseconds=1)
+        return current
+
+
+def _operator_files(root: Path) -> tuple[Path, Path, Path, Path]:
+    from inci_shadow_lab.operator_io import write_operator_json
+
+    paths = (
+        root / "binding.json", root / "prematch.json",
+        root / "adaptive.json", root / "trade.json",
+    )
+    values = (
+        binding(),
+        bootstrap_artifact(
+            cutoff=START - timedelta(days=2),
+            supported_players=(("ATP", "a"), ("ATP", "b")),
+            supported_surfaces=("HARD",),
+        ),
+        bootstrap_adaptive_artifact(cutoff=START - timedelta(days=2)),
+        bootstrap_trade_value_artifact(cutoff=START - timedelta(days=2)),
+    )
+    for path, value in zip(paths, values, strict=True):
+        write_operator_json(path, value)
+    return paths
+
+
+def _book_payload() -> dict[str, object]:
+    return {
+        "orderbook_fp": {
+            "yes_dollars": [["0.4500", "5.00"]],
+            "no_dollars": [["0.4500", "5.00"]],
+        },
+    }
+
+
+def _collect_fixture(root: Path, timer: _Time) -> tuple[Path, tuple[Path, Path, Path, Path]]:
+    from inci_shadow_lab.operator import OperatorServices
+
+    paths = _operator_files(root)
+    first_score = {
+        "timestamp": "2026-08-07T12:00:00Z", "sets": [0, 0],
+        "games": [[0], [0]], "points": ["0", "0"], "server": 1,
+        "is_tiebreak": False,
+    }
+    second_score = {**first_score, "timestamp": "2026-08-07T12:00:30Z", "points": ["15", "0"]}
+    kalshi_evidence: list[object] = []
+    for index in range(2):
+        kalshi_evidence.extend((
+            _book_payload(), _book_payload(),
+            _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+        ))
+        if index == 1:
+            kalshi_evidence.extend((_book_payload(), _book_payload()))
+    services = OperatorServices(
+        live_session=_RouteSession([match_payload(), first_score, second_score]),
+        kalshi_session=_RouteSession(kalshi_evidence),
+        clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+    )
+    state = root / "state"
+    with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+        main([
+            "collect", "--store", str(state), "--binding", str(paths[0]),
+            "--prematch-artifact", str(paths[1]), "--adaptive-artifact", str(paths[2]),
+            "--trade-artifact", str(paths[3]), "--poll-count", "2",
+            "--latency-ms", "1000",
+        ], stdout=StringIO(), services=services)
+    return state, paths
+
+
+def _completed_payload() -> dict[str, object]:
+    return {
+        **match_payload(status="completed"),
+        "tournament": "Synthetic Open",
+        "tournament_id": "synthetic-open-atp",
+        "indoor": False,
+        "event_status": None,
+        "score": {
+            "sets": [2, 0], "games": [[6, 6], [4, 3]],
+            "points": [None, None], "server": None, "is_tiebreak": False,
+            "timestamp": "2026-08-07T12:01:31Z",
+        },
+        "winner": 1,
+        "withdrew": None,
+    }
+
+
+def _market_payload(ticker: str, *, result: str, value: str) -> dict[str, object]:
+    return {
+        "market": {
+            "ticker": ticker, "event_ticker": "EVENT-1", "market_type": "binary",
+            "status": "finalized", "result": result, "settlement_value_dollars": value,
+            "settlement_ts": "2026-08-07T12:01:31Z",
+        },
+    }
+
+
+def _active_market_payload(ticker: str) -> dict[str, object]:
+    return {
+        "market": {
+            "ticker": ticker, "event_ticker": "EVENT-1",
+            "market_type": "binary", "status": "active",
+        },
+    }
+
+
+def _complete_training_store(root: Path, index: int, model_artifacts: tuple[object, object, object]) -> None:
+    from decimal import Decimal
+    from inci_shadow_lab.contracts import BookLevel, MarketBook, PlayerSide, Score
+    from inci_shadow_lab.kalshi_public import KalshiMarket, KalshiSettlement, SettlementState
+    from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
+    from inci_shadow_lab.live_tennis import LiveTennisMatch, LiveTennisScore
+    from inci_shadow_lab.paper_broker import PaperBroker
+    from inci_shadow_lab.runtime import ShadowRuntime
+    from inci_shadow_lab.store import JsonlStore
+
+    at = START + timedelta(days=index)
+    match_id = f"training-{index}"
+    live_match = LiveTennisMatch(match_id, "atp", "a", "Player A", "b", "Player B", 3, "live", "hard", at)
+    reviewed = Binding.create(
+        provider_id_namespace="livetennisapi:v1", match_id=match_id,
+        player_a_id="a", player_a_name="Player A", player_b_id="b", player_b_name="Player B",
+        model_id_namespace="historical-csv-v1", model_player_a_id="a", model_player_b_id="b",
+        tour="ATP", surface="HARD", scheduled_at=at, event_ticker=f"EVENT-{index}",
+        player_a_ticker=f"A-{index}", player_b_ticker=f"B-{index}",
+        reviewed_at=START - timedelta(days=3), reviewed_by="operator",
+    )
+    prematch, adaptive, trade = model_artifacts
+    runtime = ShadowRuntime(
+        store=JsonlStore(root), binding=reviewed,
+        prematch_artifact=prematch, adaptive_artifact=adaptive, trade_value_artifact=trade,
+        broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)),
+        horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)),
+        settlement_labeler=SettlementLabeler(), sleep=lambda _: None,
+        clock=lambda: at + timedelta(seconds=500),
+    )
+    runtime.start(live_match)
+
+    def books(seconds: int, marker: str) -> tuple[MarketBook, MarketBook]:
+        captured = at + timedelta(seconds=seconds)
+        return tuple(
+            MarketBook(
+                f"{marker}-{ticker}", ticker, captured,
+                (BookLevel(Decimal("0.45"), Decimal("5")),),
+                (BookLevel(Decimal("0.55"), Decimal("5")),), raw * 64,
+            )
+            for ticker, raw in ((f"A-{index}", "a"), (f"B-{index}", "b"))
+        )  # type: ignore[return-value]
+
+    runtime.collect_once(
+        LiveTennisScore(live_match, Score(0, 0, 0, 0, "0", "0", PlayerSide.A), at, at),
+        raw_payload={"sample": 0}, books=books(0, "base"),
+    )
+    runtime.collect_once(
+        LiveTennisScore(live_match, Score(0, 0, 0, 0, "15", "0", PlayerSide.A), at + timedelta(seconds=30), at + timedelta(seconds=30)),
+        raw_payload={"sample": 1}, books=books(30, "decision"),
+    )
+    runtime.label_horizons(
+        books=books(60, "h30") + books(90, "h60") + books(330, "h300"),
+        as_of=at + timedelta(seconds=335),
+    )
+    markets = (
+        KalshiMarket(
+            f"market-a-{index}", f"A-{index}", f"EVENT-{index}", "finalized",
+            at + timedelta(seconds=400),
+            KalshiSettlement(SettlementState.FINALIZED, Decimal("1"), at + timedelta(seconds=390)),
+            "c" * 64,
+        ),
+        KalshiMarket(
+            f"market-b-{index}", f"B-{index}", f"EVENT-{index}", "finalized",
+            at + timedelta(seconds=400),
+            KalshiSettlement(SettlementState.FINALIZED, Decimal("0"), at + timedelta(seconds=390)),
+            "d" * 64,
+        ),
+    )
+    terminal = {
+        "id": match_id, "tournament": "Synthetic Open", "tour": "atp",
+        "tournament_id": "synthetic-open-atp", "surface": "hard", "indoor": False,
+        "format": "BO3", "round": "Quarterfinal", "round_code": "QF",
+        "status": "completed", "event_status": None, "is_doubles": False,
+        "scheduled_time": at.isoformat().replace("+00:00", "Z"),
+        "players": {"p1": {"id": "a", "name": "Player A"}, "p2": {"id": "b", "name": "Player B"}},
+        "score": {
+            "sets": [2, 0], "games": [[6, 6], [4, 3]], "points": [None, None],
+            "server": None, "is_tiebreak": False,
+            "timestamp": (at + timedelta(seconds=390)).isoformat().replace("+00:00", "Z"),
+        },
+        "winner": 1, "withdrew": None,
+    }
+    runtime.reconcile_settlement(
+        markets=markets, terminal_payload=terminal,
+        terminal_received_at=at + timedelta(seconds=400),
+    )
+    runtime.store.close()
+
+
+class DefaultTransportLifecycleTests(unittest.TestCase):
+    def test_live_transport_owns_and_closes_safe_default_session(self) -> None:
+        """Removing the default session would make the real CLI injection-only again."""
+        from inci_shadow_lab import live_tennis_transport as module
+
+        fake = _Session()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(module._requests, "Session", return_value=fake):
+                transport = module.LiveTennisTransport(
+                    ledger_root=Path(directory), api_key="provider-secret",
+                )
+                self.assertFalse(fake.trust_env)
+                transport.close()
+        self.assertTrue(fake.closed)
+
+    def test_kalshi_default_session_is_credential_blind_and_context_owned(self) -> None:
+        """Ambient netrc credentials must not enter the public GET-only transport."""
+        from inci_shadow_lab import kalshi_public as module
+
+        fake = _Session()
+        with patch.object(module._requests, "Session", return_value=fake):
+            with module.KalshiPublicTransport() as transport:
+                self.assertIsInstance(transport, module.KalshiPublicTransport)
+                self.assertFalse(fake.trust_env)
+        self.assertTrue(fake.closed)
+
+
+class StrictOperatorJsonTests(unittest.TestCase):
+    def test_binding_and_artifacts_round_trip_with_digest_revalidation(self) -> None:
+        """A loader that trusts JSON fields could silently accept a changed model or binding."""
+        from inci_shadow_lab.operator_io import (
+            load_adaptive_artifact,
+            load_binding,
+            load_prematch_artifact,
+            load_trade_value_artifact,
+            write_operator_json,
+        )
+
+        prematch = bootstrap_artifact(
+            cutoff=START - timedelta(days=2),
+            supported_players=(("ATP", "a"), ("ATP", "b")),
+            supported_surfaces=("HARD",),
+        )
+        adaptive = bootstrap_adaptive_artifact(cutoff=START - timedelta(days=2))
+        trade = bootstrap_trade_value_artifact(cutoff=START - timedelta(days=2))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = tuple(root / name for name in ("binding.json", "prematch.json", "adaptive.json", "trade.json"))
+            for path, value in zip(paths, (binding(), prematch, adaptive, trade), strict=True):
+                write_operator_json(path, value)
+            self.assertEqual(load_binding(paths[0]), binding())
+            self.assertEqual(load_prematch_artifact(paths[1]), prematch)
+            self.assertEqual(load_adaptive_artifact(paths[2]), adaptive)
+            self.assertEqual(load_trade_value_artifact(paths[3]), trade)
+
+            tampered = json.loads(paths[2].read_text(encoding="utf-8"))
+            tampered["payload"]["coefficients"][0] = "1"
+            # Recompute the outer envelope hash: the model's own canonical
+            # artifact digest must still reject the modified coefficient.
+            from inci_shadow_lab.canonical import digest
+            tampered["payload_digest"] = digest(
+                "operator_json_payload",
+                {"kind": tampered["kind"], "payload": tampered["payload"]},
+            )
+            paths[2].write_text(canonical_json(tampered) + "\n", encoding="ascii")
+            with self.assertRaises(ValueError):
+                load_adaptive_artifact(paths[2])
+
+            ignored = json.loads(paths[1].read_text(encoding="ascii"))
+            ignored["payload"]["supported_tour_surfaces"].append(["ignored"])
+            ignored["payload_digest"] = digest(
+                "operator_json_payload",
+                {"kind": ignored["kind"], "payload": ignored["payload"]},
+            )
+            paths[1].write_text(canonical_json(ignored) + "\n", encoding="ascii")
+            with self.assertRaises(ValueError):
+                load_prematch_artifact(paths[1])
+
+    def test_strict_loader_rejects_unknown_and_duplicate_json_fields(self) -> None:
+        """Unknown or duplicated keys must not be interpreted differently by two readers."""
+        from inci_shadow_lab.operator_io import load_binding, write_operator_json
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "binding.json"
+            write_operator_json(path, binding())
+            value = json.loads(path.read_text(encoding="utf-8"))
+            value["unexpected"] = True
+            path.write_text(json.dumps(value), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_binding(path)
+            path.write_text('{"kind":"binding","kind":"binding","payload":{},"payload_digest":"' + "a" * 64 + '"}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_binding(path)
+
+
+class RealOperatorCommandTests(unittest.TestCase):
+    def test_init_store_can_publish_the_first_bootstrap_model_pair(self) -> None:
+        """A fresh CLI installation must be able to collect before trained rows exist."""
+        from inci_shadow_lab.operator_io import (
+            load_adaptive_artifact,
+            load_trade_value_artifact,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact_dir = root / "artifacts"
+            self.assertEqual(main([
+                "init-store", "--store", str(root / "state"),
+                "--bootstrap-cutoff", "2026-08-01T00:00:00Z",
+                "--artifact-dir", str(artifact_dir),
+            ], stdout=StringIO()), 0)
+            adaptive = load_adaptive_artifact(artifact_dir / "bootstrap-adaptive.json")
+            trade = load_trade_value_artifact(artifact_dir / "bootstrap-trade.json")
+            self.assertEqual(adaptive.training_kind, "bootstrap")
+            self.assertEqual(trade.training_kind, "bootstrap")
+            self.assertEqual(adaptive.cutoff, trade.cutoff)
+
+    def test_free_plan_collection_reserves_ten_of_one_hundred_daily_calls(self) -> None:
+        """Metadata plus score polls must fit the current FREE provider allowance."""
+        from inci_shadow_lab.live_tennis_transport import (
+            DEFAULT_DAILY_BUDGET,
+            FREE_DAILY_LIMIT,
+            FREE_DAILY_RESERVE,
+        )
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        self.assertEqual(FREE_DAILY_LIMIT, 100)
+        self.assertEqual(FREE_DAILY_RESERVE, 10)
+        self.assertEqual(DEFAULT_DAILY_BUDGET, 90)
+        with self.assertRaisesRegex(ValueError, "collect_config_invalid"):
+            collect(
+                store_root=Path("unused"),
+                binding_path=Path("unused"),
+                prematch_path=Path("unused"),
+                adaptive_path=Path("unused"),
+                trade_path=Path("unused"),
+                poll_count=90,
+                latency_ms=0,
+                max_staleness_ms=1,
+                services=OperatorServices(),
+            )
+
+    def test_validate_binding_uses_strict_local_json_without_network(self) -> None:
+        """Validation must check the reviewed digest and exact provider identity locally."""
+        from inci_shadow_lab.canonical import to_primitive
+        from inci_shadow_lab.operator_io import load_binding, write_operator_json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binding_path = root / "binding.json"
+            match_path = root / "match.json"
+            write_operator_json(binding_path, binding())
+            match_path.write_text(json.dumps(match_payload()), encoding="utf-8")
+            output = StringIO()
+            code = main([
+                "validate-binding", "--store", str(root / "state"),
+                "--binding", str(binding_path), "--match-json", str(match_path),
+            ], stdout=output)
+            self.assertEqual(code, 0)
+            self.assertIn(binding().reviewed_digest, output.getvalue())
+
+            proposed = to_primitive(binding())
+            assert isinstance(proposed, dict)
+            proposed.pop("record_id")
+            proposed.pop("reviewed_digest")
+            proposal_path = root / "binding-spec.json"
+            created_path = root / "created-binding.json"
+            proposal_path.write_text(canonical_json(proposed) + "\n", encoding="ascii")
+            self.assertEqual(main([
+                "validate-binding", "--store", str(root / "state"),
+                "--binding", str(created_path), "--binding-spec", str(proposal_path),
+                "--match-json", str(match_path),
+            ], stdout=StringIO()), 0)
+            self.assertEqual(load_binding(created_path), binding())
+
+            wrong = match_payload()
+            wrong["surface"] = "clay"
+            match_path.write_text(json.dumps(wrong), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                main([
+                    "validate-binding", "--store", str(root / "state"),
+                    "--binding", str(binding_path), "--match-json", str(match_path),
+                ], stdout=StringIO())
+
+    def test_train_prematch_reads_exact_csv_and_publishes_reloadable_json(self) -> None:
+        """The operator command must emit a self-validating artifact, not a pickle."""
+        from inci_shadow_lab.operator_io import load_prematch_artifact
+
+        raw = (
+            "match_id,start_time_utc,tour,surface,is_doubles,best_of,player_a_id,player_b_id,winner_id\n"
+            "old-1,2026-01-01T12:00:00Z,ATP,HARD,false,3,a,b,a\n"
+            "old-2,2026-02-01T12:00:00Z,ATP,HARD,false,3,b,a,a\n"
+        ).encode("ascii")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "history.csv"
+            target = root / "prematch.json"
+            source.write_bytes(raw)
+            output = StringIO()
+            code = main([
+                "train-prematch", "--store", str(root / "state"),
+                "--csv", str(source), "--cutoff", "2026-08-01T00:00:00Z",
+                "--output", str(target),
+            ], stdout=output)
+            self.assertEqual(code, 0)
+            artifact = load_prematch_artifact(target)
+            self.assertEqual(artifact.match_count, 2)
+            self.assertEqual(artifact.training_match_ids, ("old-1", "old-2"))
+            self.assertIn(artifact.artifact_digest, output.getvalue())
+            self.assertIn("NO_EDGE_CLAIM", output.getvalue())
+
+    def test_collect_is_callback_free_and_uses_fixed_thirty_second_polling(self) -> None:
+        """A real operator run must capture score/books and never shorten the provider cadence."""
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.operator_io import write_operator_json
+        from inci_shadow_lab.store import JsonlStore
+
+        first_score = {
+            "timestamp": "2026-08-07T12:00:00Z", "sets": [0, 0],
+            "games": [[0], [0]], "points": ["0", "0"], "server": 1,
+            "is_tiebreak": False,
+        }
+        second_score = {**first_score, "timestamp": "2026-08-07T12:00:30Z", "points": ["15", "0"]}
+        book = {
+            "orderbook_fp": {
+                "yes_dollars": [["0.4500", "5.00"]],
+                "no_dollars": [["0.4500", "5.00"]],
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            binding_path = root / "binding.json"
+            prematch_path = root / "prematch.json"
+            adaptive_path = root / "adaptive.json"
+            trade_path = root / "trade.json"
+            write_operator_json(binding_path, binding())
+            write_operator_json(prematch_path, bootstrap_artifact(
+                cutoff=START - timedelta(days=2),
+                supported_players=(("ATP", "a"), ("ATP", "b")),
+                supported_surfaces=("HARD",),
+            ))
+            write_operator_json(adaptive_path, bootstrap_adaptive_artifact(cutoff=START - timedelta(days=2)))
+            write_operator_json(trade_path, bootstrap_trade_value_artifact(cutoff=START - timedelta(days=2)))
+            live = _RouteSession([match_payload(), first_score, second_score])
+            kalshi = _RouteSession([
+                book, book, _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+                book, book, _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+                book, book,
+            ])
+            timer = _Time()
+            services = OperatorServices(
+                live_session=live,
+                kalshi_session=kalshi,
+                clock=timer.clock,
+                monotonic=timer.monotonic,
+                sleep=timer.sleep,
+            )
+            output = StringIO()
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                code = main([
+                    "collect", "--store", str(state), "--binding", str(binding_path),
+                    "--prematch-artifact", str(prematch_path),
+                    "--adaptive-artifact", str(adaptive_path),
+                    "--trade-artifact", str(trade_path),
+                    "--poll-count", "2", "--latency-ms", "1000",
+                ], stdout=output, services=services)
+            self.assertEqual(code, 0)
+            self.assertEqual(timer.sleeps, [30.0, 1.0])
+            self.assertEqual(len(live.urls), 3)
+            self.assertEqual(len(kalshi.urls), 10)
+            self.assertEqual(sum("/orderbook" in url for url in kalshi.urls), 6)
+            with JsonlStore(state) as store:
+                self.assertEqual(len(tuple(store.records("derived_actions"))), 3)
+                self.assertEqual(len(tuple(store.records("derived_fills"))), 2)
+                self.assertEqual(len(tuple(store.records("derived_trade_predictions"))), 9)
+            self.assertIn("observations=2", output.getvalue())
+            self.assertIn("opportunities=1", output.getvalue())
+
+    def test_collect_dry_run_validates_local_inputs_without_network(self) -> None:
+        """Dry-run must reject corrupt artifacts before spending provider quota."""
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = _operator_files(root)
+            live = _RouteSession([])
+            kalshi = _RouteSession([])
+            services = OperatorServices(live_session=live, kalshi_session=kalshi)
+            argv = [
+                "collect", "--store", str(root / "state"), "--dry-run",
+                "--binding", str(paths[0]), "--prematch-artifact", str(paths[1]),
+                "--adaptive-artifact", str(paths[2]), "--trade-artifact", str(paths[3]),
+                "--poll-count", "2",
+            ]
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                self.assertEqual(main(argv, stdout=StringIO(), services=services), 0)
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+
+            settlement_argv = [
+                "reconcile-settlement", "--store", str(root / "state"), "--dry-run",
+                "--binding", str(paths[0]), "--prematch-artifact", str(paths[1]),
+                "--adaptive-artifact", str(paths[2]), "--trade-artifact", str(paths[3]),
+            ]
+            with patch.dict("os.environ", {}, clear=True):
+                with self.assertRaisesRegex(ValueError, "live_tennis_api_key_missing"):
+                    main(settlement_argv, stdout=StringIO(), services=services)
+
+            tampered = json.loads(paths[2].read_text(encoding="ascii"))
+            tampered["payload_digest"] = "0" * 64
+            paths[2].write_text(canonical_json(tampered) + "\n", encoding="ascii")
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                with self.assertRaisesRegex(ValueError, "operator_json_digest_invalid"):
+                    main(argv, stdout=StringIO(), services=services)
+
+    def test_collect_captures_and_finalizes_horizons_without_manual_five_second_job(self) -> None:
+        """Thirty-second collection must retain target books until labels become due."""
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.store import JsonlStore
+
+        first = {
+            "timestamp": "2026-08-07T12:00:00Z", "sets": [0, 0],
+            "games": [[0], [0]], "points": ["0", "0"], "server": 1,
+            "is_tiebreak": False,
+        }
+        second = {**first, "timestamp": "2026-08-07T12:00:30Z", "points": ["15", "0"]}
+        later = [
+            {
+                **second,
+                "timestamp": (START + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z"),
+            }
+            for seconds in range(60, 361, 30)
+        ]
+        evidence: list[object] = []
+        for index in range(13):
+            evidence.extend((
+                _book_payload(), _book_payload(),
+                _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+            ))
+            if index == 1:
+                evidence.extend((_book_payload(), _book_payload()))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = _operator_files(root)
+            timer = _Time()
+            services = OperatorServices(
+                live_session=_RouteSession([match_payload(), first, second, *later]),
+                kalshi_session=_RouteSession(evidence),
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            state = root / "state"
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                self.assertEqual(main([
+                    "collect", "--store", str(state), "--binding", str(paths[0]),
+                    "--prematch-artifact", str(paths[1]), "--adaptive-artifact", str(paths[2]),
+                    "--trade-artifact", str(paths[3]), "--poll-count", "13",
+                    "--latency-ms", "1000",
+                ], stdout=StringIO(), services=services), 0)
+            with JsonlStore(state) as store:
+                labels = tuple(store.records("derived_horizon_labels"))
+            self.assertEqual(len(labels), 9)
+            self.assertEqual({row["horizon_seconds"] for row in labels}, {30, 60, 300})
+            self.assertEqual({row["status"] for row in labels}, {"available"})
+
+    def test_collect_persists_timestamp_null_as_nonactionable_gap_and_continues(self) -> None:
+        """A documented null provider clock must not invent a point or stop later polls."""
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.store import JsonlStore
+
+        first = {
+            "timestamp": "2026-08-07T12:00:00Z", "sets": [0, 0],
+            "games": [[0], [0]], "points": ["0", "0"], "server": 1,
+            "is_tiebreak": False,
+        }
+        missing_time = {**first, "timestamp": None, "points": ["15", "0"]}
+        third = {**first, "timestamp": "2026-08-07T12:01:00Z", "points": ["15", "0"]}
+        evidence = [
+            item
+            for _ in range(3)
+            for item in (
+                _book_payload(), _book_payload(),
+                _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+            )
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = _operator_files(root)
+            timer = _Time()
+            services = OperatorServices(
+                live_session=_RouteSession([match_payload(), first, missing_time, third]),
+                kalshi_session=_RouteSession(evidence),
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            state = root / "state"
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                self.assertEqual(main([
+                    "collect", "--store", str(state), "--binding", str(paths[0]),
+                    "--prematch-artifact", str(paths[1]), "--adaptive-artifact", str(paths[2]),
+                    "--trade-artifact", str(paths[3]), "--poll-count", "3",
+                    "--latency-ms", "1000",
+                ], stdout=StringIO(), services=services), 0)
+            with JsonlStore(state) as store:
+                gaps = tuple(store.records("raw_score_gaps"))
+                transitions = tuple(store.records("derived_transitions"))
+                actions = tuple(store.records("derived_actions"))
+            self.assertEqual(len(gaps), 1)
+            self.assertEqual(gaps[0]["reason"], "provider_timestamp_missing")
+            self.assertEqual(tuple(row["kind"] for row in transitions), ("gap",))
+            self.assertEqual(actions, ())
+
+    def test_real_collect_defaults_to_the_useful_free_plan_session(self) -> None:
+        """The default uses every non-reserved FREE call instead of one baseline poll."""
+        from inci_shadow_lab.cli import _parser
+
+        args = _parser().parse_args(["collect", "--store", "unused"])
+        self.assertEqual(args.poll_count, 89)
+
+    def test_label_horizons_fetches_public_books_and_persists_due_labels(self) -> None:
+        """A target-time book remains usable when finalization happens after its 5s window."""
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.store import JsonlStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timer = _Time()
+            state, paths = _collect_fixture(root, timer)
+            timer.sleep(29.0)  # Exactly the first decision's 30-second target.
+            target_kalshi = _RouteSession([
+                _book_payload(), _book_payload(),
+                _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+            ])
+            target_services = OperatorServices(
+                live_session=_RouteSession([]), kalshi_session=target_kalshi,
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            argv = [
+                "label-horizons", "--store", str(state), "--binding", str(paths[0]),
+                "--prematch-artifact", str(paths[1]), "--adaptive-artifact", str(paths[2]),
+                "--trade-artifact", str(paths[3]), "--latency-ms", "1000",
+            ]
+            self.assertEqual(main(argv, stdout=StringIO(), services=target_services), 0)
+            timer.sleep(10.0)
+            late_kalshi = _RouteSession([
+                _book_payload(), _book_payload(),
+                _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+            ])
+            late_services = OperatorServices(
+                live_session=_RouteSession([]), kalshi_session=late_kalshi,
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            output = StringIO()
+            code = main(argv, stdout=output, services=late_services)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(target_kalshi.urls), 4)
+            self.assertEqual(len(late_kalshi.urls), 4)
+            with JsonlStore(state) as store:
+                labels = tuple(store.records("derived_horizon_labels"))
+            self.assertEqual(len(labels), 3)
+            self.assertEqual({item["horizon_seconds"] for item in labels}, {30})
+            self.assertEqual({item["status"] for item in labels}, {"available"})
+            self.assertIn("labels=3", output.getvalue())
+
+    def test_reconcile_settlement_fetches_provider_terminal_and_two_public_markets(self) -> None:
+        """Settlement must bind provider winner evidence to both finalized sibling markets."""
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.store import JsonlStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timer = _Time()
+            state, paths = _collect_fixture(root, timer)
+            live = _RouteSession([_completed_payload()])
+            kalshi = _RouteSession([
+                _market_payload("A-YES", result="yes", value="1.0000"),
+                _market_payload("B-YES", result="no", value="0.0000"),
+            ])
+            services = OperatorServices(
+                live_session=live, kalshi_session=kalshi,
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            output = StringIO()
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                code = main([
+                    "reconcile-settlement", "--store", str(state),
+                    "--binding", str(paths[0]), "--prematch-artifact", str(paths[1]),
+                    "--adaptive-artifact", str(paths[2]), "--trade-artifact", str(paths[3]),
+                    "--latency-ms", "1000",
+                ], stdout=output, services=services)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(live.urls), 1)
+            self.assertEqual(len(kalshi.urls), 2)
+            self.assertTrue(all("/orderbook" not in url for url in kalshi.urls))
+            with JsonlStore(state) as store:
+                self.assertEqual(len(tuple(store.records("derived_terminals"))), 1)
+                self.assertEqual(len(tuple(store.records("derived_settlement_labels"))), 3)
+            self.assertIn("labels=3", output.getvalue())
+
+    def test_pending_pair_persists_terminal_and_remains_retryable(self) -> None:
+        """Provider completion is durable without consuming the later authoritative payout."""
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.store import JsonlStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timer = _Time()
+            state, paths = _collect_fixture(root, timer)
+            pending_a = _market_payload("A-YES", result="yes", value="1.0000")
+            pending_b = _market_payload("B-YES", result="no", value="0.0000")
+            pending_a["market"]["status"] = "disputed"  # type: ignore[index]
+            pending_b["market"]["status"] = "disputed"  # type: ignore[index]
+            services = OperatorServices(
+                live_session=_RouteSession([_completed_payload()]),
+                kalshi_session=_RouteSession([pending_a, pending_b]),
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                self.assertEqual(main([
+                    "reconcile-settlement", "--store", str(state),
+                    "--binding", str(paths[0]), "--prematch-artifact", str(paths[1]),
+                    "--adaptive-artifact", str(paths[2]), "--trade-artifact", str(paths[3]),
+                    "--latency-ms", "1000",
+                ], stdout=StringIO(), services=services), 0)
+            with JsonlStore(state) as store:
+                self.assertEqual(len(tuple(store.records("derived_terminals"))), 1)
+                self.assertEqual(tuple(store.records("derived_settlement_labels")), ())
+                self.assertEqual(len(tuple(store.records("raw_kalshi_markets"))), 2)
+
+            timer.sleep(1.0)
+            finalized = OperatorServices(
+                live_session=_RouteSession([_completed_payload()]),
+                kalshi_session=_RouteSession([
+                    _market_payload("A-YES", result="yes", value="1.0000"),
+                    _market_payload("B-YES", result="no", value="0.0000"),
+                ]),
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                self.assertEqual(main([
+                    "reconcile-settlement", "--store", str(state),
+                    "--binding", str(paths[0]), "--prematch-artifact", str(paths[1]),
+                    "--adaptive-artifact", str(paths[2]), "--trade-artifact", str(paths[3]),
+                    "--latency-ms", "1000",
+                ], stdout=StringIO(), services=finalized), 0)
+            with JsonlStore(state) as store:
+                self.assertEqual(len(tuple(store.records("derived_terminals"))), 1)
+                self.assertEqual(len(tuple(store.records("derived_settlement_labels"))), 3)
+
+    def test_terminal_is_durable_before_kalshi_transport_failure(self) -> None:
+        from inci_shadow_lab.kalshi_public import KalshiPublicTransportError
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.store import JsonlStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timer = _Time()
+            state, paths = _collect_fixture(root, timer)
+            services = OperatorServices(
+                live_session=_RouteSession([_completed_payload()]),
+                kalshi_session=_RouteSession([]),
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            with patch.dict(
+                "os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"},
+                clear=False,
+            ):
+                with self.assertRaisesRegex(
+                    KalshiPublicTransportError, "kalshi_public_network_error",
+                ):
+                    main([
+                        "reconcile-settlement", "--store", str(state),
+                        "--binding", str(paths[0]),
+                        "--prematch-artifact", str(paths[1]),
+                        "--adaptive-artifact", str(paths[2]),
+                        "--trade-artifact", str(paths[3]),
+                        "--latency-ms", "1000",
+                    ], stdout=StringIO(), services=services)
+            with JsonlStore(state) as store:
+                self.assertEqual(len(tuple(store.records("derived_terminals"))), 1)
+                self.assertEqual(
+                    tuple(store.records("derived_reconciliation_intents")), (),
+                )
+                self.assertEqual(tuple(store.records("raw_kalshi_markets")), ())
+
+    def test_training_commands_build_one_verified_coherent_adaptive_trade_bundle(self) -> None:
+        """Either model command must train the coupled bundle from replay-verified match stores."""
+        from inci_shadow_lab.operator_io import load_training_result
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            common = (
+                bootstrap_artifact(
+                    cutoff=START - timedelta(days=2),
+                    supported_players=(("ATP", "a"), ("ATP", "b")),
+                    supported_surfaces=("HARD",),
+                ),
+                bootstrap_adaptive_artifact(cutoff=START - timedelta(days=2)),
+                bootstrap_trade_value_artifact(cutoff=START - timedelta(days=2)),
+            )
+            match_roots = tuple(root / f"match-{index}" for index in range(3))
+            for index, match_root in enumerate(match_roots):
+                _complete_training_store(match_root, index, common)
+            outputs = []
+            for command in ("train-adaptive", "train-trade-value"):
+                result_path = root / f"{command}.json"
+                argv = [
+                    command, "--store", str(root / f"models-{command}"),
+                    "--output", str(result_path), "--min-train-matches", "1",
+                    "--validation-matches", "1", "--test-matches", "1",
+                    "--iterations", "5", "--l2", "0",
+                ]
+                for match_root in match_roots:
+                    argv.extend(("--match-store", str(match_root)))
+                output = StringIO()
+                self.assertEqual(main(argv, stdout=output), 0)
+                result = load_training_result(result_path)
+                from inci_shadow_lab.operator_io import load_adaptive_artifact, load_trade_value_artifact
+                adaptive_path = result_path.with_name(f"{result_path.stem}.adaptive.json")
+                trade_path = result_path.with_name(f"{result_path.stem}.trade.json")
+                self.assertEqual(load_adaptive_artifact(adaptive_path), result.artifacts.adaptive)
+                self.assertEqual(load_trade_value_artifact(trade_path), result.artifacts.trade_value)
+                self.assertEqual(result.artifacts.adaptive.cutoff, result.artifacts.trade_value.cutoff)
+                self.assertEqual(result.artifacts.trade_value.source_digest, result.artifacts.input_digest)
+                self.assertEqual(result.artifacts.adaptive.source_digests, (result.artifacts.input_digest,))
+                self.assertTrue((root / f"models-{command}" / "current-model-artifacts.json").is_file())
+                self.assertIn(result.artifacts.artifact_digest, output.getvalue())
+                self.assertIn("coupled_adaptive_trade_bundle=true", output.getvalue())
+                outputs.append(result.artifacts.artifact_digest)
+            self.assertEqual(outputs[0], outputs[1])
+
+    def test_prospective_raw_tape_change_after_seal_is_rejected(self) -> None:
+        """The digest printed in a report must describe the bytes actually evaluated."""
+        from inci_shadow_lab.operator import (
+            _raw_evidence_digest,
+            _require_unchanged_raw_evidence,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            match_root = Path(directory) / "match"
+            raw = match_root / "raw"
+            raw.mkdir(parents=True)
+            tape = raw / "raw_score_observations.jsonl"
+            tape.write_bytes(b"first\n")
+            sealed = _raw_evidence_digest((match_root,))
+            tape.write_bytes(b"second\n")
+            with self.assertRaisesRegex(ValueError, "raw_evidence_changed_after_seal"):
+                _require_unchanged_raw_evidence((match_root,), sealed)
+
+    def test_prospective_evaluate_enrolls_before_match_and_consumes_labels_once(self) -> None:
+        """An unseen report must be predeclared and irreversibly single-use before labels are read."""
+        from decimal import Decimal, localcontext
+        from inci_shadow_lab.dataset_builder import build_training_dataset
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.operator_io import (
+            load_evaluation_report,
+            write_operator_json,
+        )
+        from inci_shadow_lab.report import ReportError
+        from inci_shadow_lab.training import TrainingConfig, train_models
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            common = (
+                bootstrap_artifact(
+                    cutoff=START - timedelta(days=2),
+                    supported_players=(("ATP", "a"), ("ATP", "b")),
+                    supported_surfaces=("HARD",),
+                ),
+                bootstrap_adaptive_artifact(cutoff=START - timedelta(days=2)),
+                bootstrap_trade_value_artifact(cutoff=START - timedelta(days=2)),
+            )
+            development = tuple(root / f"development-{index}" for index in range(3))
+            for index, match_root in enumerate(development):
+                _complete_training_store(match_root, index, common)
+            result = train_models(
+                build_training_dataset(development),
+                TrainingConfig(
+                    min_train_matches=1, validation_matches=1, test_matches=1,
+                    l2_candidates=(Decimal("0"),), iterations=5,
+                ),
+            )
+            result_path = root / "training-result.json"
+            prematch_path = root / "prematch.json"
+            plan_path = root / "future-plan.json"
+            future_json = root / "future.json"
+            write_operator_json(result_path, result)
+            write_operator_json(prematch_path, common[0])
+            binding_path = root / "binding.json"
+            adaptive_path = root / "trained-adaptive.json"
+            trade_path = root / "trained-trade.json"
+            write_operator_json(binding_path, binding())
+            write_operator_json(adaptive_path, result.artifacts.adaptive)
+            write_operator_json(trade_path, result.artifacts.trade_value)
+            from inci_shadow_lab.operator import _loaded_files
+            with self.assertRaisesRegex(ValueError, "trained_model_bundle_required"):
+                _loaded_files(
+                    binding_path, prematch_path, adaptive_path, trade_path,
+                    training_result_path=None,
+                )
+            loaded = _loaded_files(
+                binding_path, prematch_path, None, None,
+                training_result_path=result_path,
+            )
+            self.assertEqual(loaded[2:], (
+                result.artifacts.adaptive, result.artifacts.trade_value,
+            ))
+            future_json.write_text(json.dumps([
+                {"match_id": "training-3", "started_at": "2026-08-10T12:00:00Z"},
+            ]), encoding="ascii")
+            enroll_services = OperatorServices(clock=_StepClock(START + timedelta(days=2)))
+            enroll_output = StringIO()
+            self.assertEqual(main([
+                "evaluate", "--store", str(root / "ledger"), "--enroll",
+                "--training-result", str(result_path), "--prematch-artifact", str(prematch_path),
+                "--future-matches-json", str(future_json), "--cohort-plan", str(plan_path),
+            ], stdout=enroll_output, services=enroll_services), 0)
+            self.assertTrue(plan_path.is_file())
+
+            future_root = root / "future-match"
+            _complete_training_store(
+                future_root, 3,
+                (common[0], result.artifacts.adaptive, result.artifacts.trade_value),
+            )
+            report_path = root / "evaluation.json"
+            evaluation_clock = _StepClock(START + timedelta(days=4))
+            evaluation_services = OperatorServices(clock=evaluation_clock)
+            argv = [
+                "evaluate", "--store", str(root / "ledger"),
+                "--training-result", str(result_path), "--cohort-plan", str(plan_path),
+                "--match-store", str(future_root), "--output", str(report_path),
+                "--bootstrap-iterations", "10",
+            ]
+            with patch(
+                "inci_shadow_lab.operator_io.write_operator_json",
+                side_effect=OSError("simulated report-output crash"),
+            ):
+                with self.assertRaises(OSError):
+                    with localcontext() as hostile_context:
+                        hostile_context.prec = 8
+                        main(argv, stdout=StringIO(), services=evaluation_services)
+            self.assertFalse(report_path.exists())
+            # The durable ledger report is recoverable without reading or
+            # scoring the unseen labels a second time.
+            self.assertEqual(main(argv, stdout=StringIO(), services=evaluation_services), 0)
+            report = load_evaluation_report(report_path)
+            self.assertEqual(report.cohort_match_count, 1)
+            self.assertEqual(report.artifact_digest, result.artifacts.artifact_digest)
+            with self.assertRaises(ReportError):
+                main(argv, stdout=StringIO(), services=evaluation_services)
+
+            displayed = StringIO()
+            self.assertEqual(main([
+                "report", "--store", str(root / "ledger"),
+                "--evaluation-report", str(report_path),
+            ], stdout=displayed), 0)
+            self.assertIn(report.report_digest, displayed.getvalue())
+            self.assertIn("trade_30", displayed.getvalue())
+            self.assertIn(f"cohort_matches={report.cohort_match_count}", displayed.getvalue())
+            self.assertEqual(displayed.getvalue().count("adaptive_samples="), 1)
+            metric_name, metric_value = report.metrics[0]
+            self.assertIn(f"{metric_name}={metric_value}", displayed.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
