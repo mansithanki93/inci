@@ -73,8 +73,12 @@ def _identity(store: JsonlStore) -> tuple[dict[str, object], dict[str, object], 
     return manifest, binding, config
 
 
-def _terminal(store: JsonlStore, match_id: str) -> Terminal:
+def _terminal(store: JsonlStore, match_id: str) -> tuple[Terminal, datetime]:
     row = _one(tuple(store.records("derived_terminals")), "completed_terminal")
+    source = _one(
+        tuple(store.records("raw_terminal_evidence")),
+        "provider_terminal_evidence",
+    )
     try:
         terminal = Terminal(
             record_id=row["record_id"],
@@ -83,16 +87,32 @@ def _terminal(store: JsonlStore, match_id: str) -> Terminal:
             status=TerminalStatus(row["status"]),
             result=None if row["result"] is None else PlayerSide(row["result"]),
         )
+        terminal_received_at = _utc(
+            source["evidence"]["received_at"], "terminal_received_at",
+        )
     except (KeyError, TypeError, ValueError) as error:
         raise DatasetBuilderError("completed_terminal_invalid") from error
     if (
         terminal.match_id != match_id
         or terminal.status is not TerminalStatus.COMPLETED
         or terminal.result is None
-        or len(tuple(store.records("raw_terminal_evidence"))) != 1
+        or terminal_received_at < terminal.ended_at
     ):
         raise DatasetBuilderError("provider_completed_terminal_required")
-    return terminal
+    settlement_intents = tuple(
+        item for item in store.records("derived_reconciliation_intents")
+        if item.get("match_id") == match_id and item.get("kind") == "settlement"
+    )
+    if len(settlement_intents) != 1:
+        raise DatasetBuilderError("authoritative_settlement_required")
+    market_ids = settlement_intents[0].get("market_ids")
+    if (
+        type(market_ids) is not list
+        or len(market_ids) != 2
+        or len(set(market_ids)) != 2
+    ):
+        raise DatasetBuilderError("authoritative_settlement_required")
+    return terminal, terminal_received_at
 
 
 def _pins(manifest: dict[str, object]) -> tuple[tuple[str, str], ...]:
@@ -113,6 +133,20 @@ def _pins(manifest: dict[str, object]) -> tuple[tuple[str, str], ...]:
     ):
         raise DatasetBuilderError("artifact_pins_invalid")
     return pins
+
+
+def _training_available_at(
+    store: JsonlStore, terminal_received_at: datetime,
+) -> datetime:
+    available = [terminal_received_at]
+    for row in store.records("derived_reconciliation_intents"):
+        try:
+            available.append(
+                _utc(row["clock_observed_at"], "reconciliation_clock_observed_at")
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise DatasetBuilderError("reconciliation_availability_invalid") from error
+    return max(available)
 
 
 def _decimal(value: object, name: str) -> Decimal:
@@ -355,6 +389,15 @@ def _training_rows(
                 raise DatasetBuilderError("trade_predictor_action_mismatch")
             seen_predictors.add(predictor_id)
             if predictor.action_kind is ActionKind.WAIT:
+                wait_horizons = tuple(
+                    label.get("horizon_seconds")
+                    for label in labels_by_action.get(predictor.action_id, ())
+                )
+                if (
+                    len(wait_horizons) != len(HORIZONS)
+                    or set(wait_horizons) != set(HORIZONS)
+                ):
+                    raise DatasetBuilderError("all_wait_horizon_labels_required")
                 continue
             fills = fills_by_action.get(predictor.action_id, ())
             if len(fills) != 1:
@@ -387,7 +430,7 @@ def _build_completed(store: JsonlStore) -> CompletedMatchInput:
     manifest, binding, _config = _identity(store)
     match_id = manifest["match_id"]
     assert isinstance(match_id, str)
-    terminal = _terminal(store, match_id)
+    terminal, terminal_received_at = _terminal(store, match_id)
     pins = _pins(manifest)
     adaptive_rows, trade_rows = _training_rows(
         store,
@@ -403,6 +446,10 @@ def _build_completed(store: JsonlStore) -> CompletedMatchInput:
         surface=str(manifest.get("surface")),
         artifact_digests=pins,
         terminal=terminal,
+        terminal_received_at=terminal_received_at,
+        training_available_at=_training_available_at(
+            store, terminal_received_at,
+        ),
         adaptive_rows=adaptive_rows,
         trade_rows=trade_rows,
     )

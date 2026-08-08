@@ -62,9 +62,10 @@ runtime will not infer a binding solely from fuzzy names.
 ## Live score collection
 
 The free Live Tennis endpoint is polled at a fixed 30-second interval. A durable
-quota ledger limits the default run to 900 requests per UTC provider day, leaving
-100 of the currently documented free 1,000-request allowance for discovery or
-recovery. The collector
+quota ledger limits the default run to 90 requests per UTC provider day, leaving
+10 of the currently documented FREE 100-request allowance for discovery or
+recovery. One metadata request plus 89 score polls covers about 44.5 minutes.
+The collector
 persists receipt time, provider timestamp, response digest, normalized score,
 and request count; it never persists the API key.
 
@@ -236,7 +237,7 @@ not recommend trades.
 ## Acceptance criteria
 
 1. No real-order capability is importable or reachable from the new package.
-2. Live Tennis polling is exactly 30 seconds and respects a durable 900/day
+2. Live Tennis polling is exactly 30 seconds and respects a durable 90/day
    default budget.
 3. Only adjacent, unambiguous score changes create opportunities.
 4. Every eligible transition creates BUY_A, BUY_B, and WAIT records.

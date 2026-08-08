@@ -32,6 +32,44 @@ class PaperOpportunity:
     fills: tuple[Fill, Fill]
 
 
+@dataclass(frozen=True, slots=True)
+class PaperDecision:
+    """Fill-free decision frozen before any delayed execution book is read."""
+
+    opportunity_id: str
+    match_id: str
+    transition_digest: str
+    binding_digest: str
+    decided_at: datetime
+    requested_quantity: Decimal
+    actions: tuple[Action, Action, Action]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.match_id) is not str or not self.match_id
+            or type(self.transition_digest) is not str or _SHA256.fullmatch(self.transition_digest) is None
+            or type(self.binding_digest) is not str or _SHA256.fullmatch(self.binding_digest) is None
+            or not isinstance(self.decided_at, datetime) or self.decided_at.tzinfo is None or self.decided_at.utcoffset() is None
+            or not isinstance(self.requested_quantity, Decimal) or not self.requested_quantity.is_finite() or self.requested_quantity <= _ZERO
+            or type(self.actions) is not tuple or len(self.actions) != 3
+        ):
+            raise PaperBrokerError("decision_invalid")
+        payload = {
+            "match_id": self.match_id,
+            "transition_digest": self.transition_digest,
+            "decided_at": self.decided_at,
+            "binding_digest": self.binding_digest,
+            "requested_quantity": self.requested_quantity,
+        }
+        if self.opportunity_id != record_id("paper_opportunity", payload):
+            raise PaperBrokerError("decision_invalid")
+        expected_actions = PaperBroker._actions(
+            self.opportunity_id, self.decided_at, self.requested_quantity,
+        )
+        if self.actions != expected_actions:
+            raise PaperBrokerError("decision_invalid")
+
+
 class PaperBroker:
     """Price independent BUY_A and BUY_B delayed-IOC counterfactuals."""
 
@@ -61,7 +99,26 @@ class PaperBroker:
         requested_quantity: Decimal,
         books: tuple[MarketBook, ...],
     ) -> PaperOpportunity:
-        """Create all actions and simulate each BUY against causal captured books."""
+        """Compatibility composition of a fill-free decision and execution."""
+        decision = self.decide(
+            match_id=match_id,
+            transition_digest=transition_digest,
+            decided_at=decided_at,
+            binding=binding,
+            requested_quantity=requested_quantity,
+        )
+        return self.execute(decision=decision, binding=binding, books=books)
+
+    def decide(
+        self,
+        *,
+        match_id: str,
+        transition_digest: str,
+        decided_at: datetime,
+        binding: Binding,
+        requested_quantity: Decimal,
+    ) -> PaperDecision:
+        """Create the three actions without accepting execution evidence."""
         if type(match_id) is not str or not match_id:
             raise PaperBrokerError("match_id_invalid")
         if type(transition_digest) is not str or _SHA256.fullmatch(transition_digest) is None:
@@ -70,24 +127,57 @@ class PaperBroker:
             raise PaperBrokerError("binding_invalid")
         if not isinstance(requested_quantity, Decimal) or not requested_quantity.is_finite() or requested_quantity <= _ZERO:
             raise PaperBrokerError("requested_quantity_invalid")
-        if type(books) is not tuple:
-            raise PaperBrokerError("books_must_be_tuple")
-
-        opportunity_id = record_id("paper_opportunity", {
+        payload = {
             "match_id": match_id,
             "transition_digest": transition_digest,
             "decided_at": decided_at,
             "binding_digest": binding.reviewed_digest,
             "requested_quantity": requested_quantity,
-        })
+        }
+        opportunity_id = record_id("paper_opportunity", payload)
         actions = self._actions(opportunity_id, decided_at, requested_quantity)
-        target_at = actions[0].decided_at + self._latency
+        return PaperDecision(
+            opportunity_id=opportunity_id,
+            match_id=match_id,
+            transition_digest=transition_digest,
+            binding_digest=binding.reviewed_digest,
+            decided_at=decided_at,
+            requested_quantity=requested_quantity,
+            actions=actions,
+        )
+
+    def execute(
+        self,
+        *,
+        decision: PaperDecision,
+        binding: Binding,
+        books: tuple[MarketBook, ...],
+    ) -> PaperOpportunity:
+        """Simulate delayed fills only after a previously frozen decision."""
+        if type(decision) is not PaperDecision or type(binding) is not Binding:
+            raise PaperBrokerError("decision_invalid")
+        expected = self.decide(
+            match_id=decision.match_id,
+            transition_digest=decision.transition_digest,
+            decided_at=decision.decided_at,
+            binding=binding,
+            requested_quantity=decision.requested_quantity,
+        )
+        if expected != decision or decision.binding_digest != binding.reviewed_digest:
+            raise PaperBrokerError("decision_invalid")
+        if type(books) is not tuple:
+            raise PaperBrokerError("books_must_be_tuple")
+        target_at = decision.decided_at + self._latency
         self._validate_books(books, binding)
         fills = (
-            self._fill(actions[0], binding.player_a_ticker, books, target_at),
-            self._fill(actions[1], binding.player_b_ticker, books, target_at),
+            self._fill(decision.actions[0], binding.player_a_ticker, books, target_at),
+            self._fill(decision.actions[1], binding.player_b_ticker, books, target_at),
         )
-        return PaperOpportunity(opportunity_id=opportunity_id, actions=actions, fills=fills)
+        return PaperOpportunity(
+            opportunity_id=decision.opportunity_id,
+            actions=decision.actions,
+            fills=fills,
+        )
 
     @staticmethod
     def _actions(
@@ -222,6 +312,9 @@ class PaperBroker:
             "outcome": outcome,
             "filled_at": target_at,
             "quantity": _ZERO,
+            "vwap": None,
+            "fee": _ZERO,
+            "depth_walk": (),
         })
         return Fill(
             record_id=fill_id,

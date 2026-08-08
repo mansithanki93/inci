@@ -368,25 +368,21 @@ def reconcile_settlement(
         )
         runtime.start(match)
         received_at = services.clock()
+        # Provider completion is the first durable boundary.  Market transport
+        # may fail or remain disputed without permitting later paper decisions.
+        runtime.reconcile_settlement(
+            markets=(),
+            terminal_payload=terminal_payload,
+            terminal_received_at=received_at,
+        )
         markets = (
             kalshi.get_market(binding.player_a_ticker),  # type: ignore[attr-defined]
             kalshi.get_market(binding.player_b_ticker),  # type: ignore[attr-defined]
         )
-        from .terminal_evidence import derive_terminal_evidence
-
-        terminal = derive_terminal_evidence(
-            match, terminal_payload, received_at=received_at,
-        ).terminal
-        if not runtime._settlement_pair_is_authoritative(markets, terminal):
-            runtime._persist_raw_markets(markets)
-            # Runtime intentionally terminalizes once provider completion is
-            # durable.  The operator waits until the sibling market pair is
-            # authoritative so a pending/disputed snapshot remains retryable.
-            raise ValueError("settlement_pair_not_authoritative")
         labels = runtime.reconcile_settlement(
             markets=markets,
             terminal_payload=terminal_payload,
-            terminal_received_at=received_at,
+            terminal_received_at=services.clock(),
         )
         return len(labels)
 

@@ -816,8 +816,8 @@ class RealOperatorCommandTests(unittest.TestCase):
                 self.assertEqual(len(tuple(store.records("derived_settlement_labels"))), 3)
             self.assertIn("labels=3", output.getvalue())
 
-    def test_pending_settlement_pair_is_retryable_and_does_not_terminalize(self) -> None:
-        """Provider completion alone must not consume the later authoritative payout."""
+    def test_pending_pair_persists_terminal_and_remains_retryable(self) -> None:
+        """Provider completion is durable without consuming the later authoritative payout."""
         from inci_shadow_lab.operator import OperatorServices
         from inci_shadow_lab.store import JsonlStore
 
@@ -835,15 +835,14 @@ class RealOperatorCommandTests(unittest.TestCase):
                 clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
             )
             with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
-                with self.assertRaisesRegex(ValueError, "settlement_pair_not_authoritative"):
-                    main([
-                        "reconcile-settlement", "--store", str(state),
-                        "--binding", str(paths[0]), "--prematch-artifact", str(paths[1]),
-                        "--adaptive-artifact", str(paths[2]), "--trade-artifact", str(paths[3]),
-                        "--latency-ms", "1000",
-                    ], stdout=StringIO(), services=services)
+                self.assertEqual(main([
+                    "reconcile-settlement", "--store", str(state),
+                    "--binding", str(paths[0]), "--prematch-artifact", str(paths[1]),
+                    "--adaptive-artifact", str(paths[2]), "--trade-artifact", str(paths[3]),
+                    "--latency-ms", "1000",
+                ], stdout=StringIO(), services=services), 0)
             with JsonlStore(state) as store:
-                self.assertEqual(tuple(store.records("derived_terminals")), ())
+                self.assertEqual(len(tuple(store.records("derived_terminals"))), 1)
                 self.assertEqual(tuple(store.records("derived_settlement_labels")), ())
                 self.assertEqual(len(tuple(store.records("raw_kalshi_markets"))), 2)
 
@@ -866,6 +865,42 @@ class RealOperatorCommandTests(unittest.TestCase):
             with JsonlStore(state) as store:
                 self.assertEqual(len(tuple(store.records("derived_terminals"))), 1)
                 self.assertEqual(len(tuple(store.records("derived_settlement_labels"))), 3)
+
+    def test_terminal_is_durable_before_kalshi_transport_failure(self) -> None:
+        from inci_shadow_lab.kalshi_public import KalshiPublicTransportError
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.store import JsonlStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timer = _Time()
+            state, paths = _collect_fixture(root, timer)
+            services = OperatorServices(
+                live_session=_RouteSession([_completed_payload()]),
+                kalshi_session=_RouteSession([]),
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            with patch.dict(
+                "os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"},
+                clear=False,
+            ):
+                with self.assertRaisesRegex(
+                    KalshiPublicTransportError, "kalshi_public_network_error",
+                ):
+                    main([
+                        "reconcile-settlement", "--store", str(state),
+                        "--binding", str(paths[0]),
+                        "--prematch-artifact", str(paths[1]),
+                        "--adaptive-artifact", str(paths[2]),
+                        "--trade-artifact", str(paths[3]),
+                        "--latency-ms", "1000",
+                    ], stdout=StringIO(), services=services)
+            with JsonlStore(state) as store:
+                self.assertEqual(len(tuple(store.records("derived_terminals"))), 1)
+                self.assertEqual(
+                    tuple(store.records("derived_reconciliation_intents")), (),
+                )
+                self.assertEqual(tuple(store.records("raw_kalshi_markets")), ())
 
     def test_training_commands_build_one_verified_coherent_adaptive_trade_bundle(self) -> None:
         """Either model command must train the coupled bundle from replay-verified match stores."""

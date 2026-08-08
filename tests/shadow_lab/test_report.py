@@ -57,7 +57,7 @@ def seal_evidence(
     *,
     raw: str = "d",
 ) -> SealedTestEvidence:
-    intent_at = max(match.terminal.ended_at for match in matches) + timedelta(seconds=1)
+    intent_at = max(match.training_available_at for match in matches) + timedelta(seconds=1)
     intent = ledger.begin_label_read(
         plan=plan,
         raw_evidence_digest=raw * 64,
@@ -105,6 +105,32 @@ class ClusterBootstrapTests(unittest.TestCase):
 
 
 class EvaluationReportTests(unittest.TestCase):
+    def test_label_read_intent_cannot_predate_horizon_label_availability(self) -> None:
+        result = train_models(dataset(), CONFIG)
+        plan, matches = future_fixture(result)
+        latest_receipt = max(match.terminal_received_at for match in matches)
+        delayed = replace(
+            matches[0],
+            training_available_at=latest_receipt + timedelta(minutes=5),
+        )
+        early = latest_receipt + timedelta(seconds=1)
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = EvaluationLedger(Path(directory))
+            intent = ledger.begin_label_read(
+                plan=plan,
+                raw_evidence_digest="d" * 64,
+                raw_evidence_sealed_at=early - timedelta(seconds=1),
+                intended_at=early,
+            )
+            with self.assertRaisesRegex(
+                ReportError, "sealed_test_label_read_order_invalid",
+            ):
+                SealedTestEvidence.create(
+                    plan=plan, label_read_intent=intent,
+                    sealed_at=early + timedelta(seconds=1),
+                    matches=(delayed, matches[1]),
+                )
+
     def test_predeclared_zero_opportunity_match_stays_in_cohort_denominator(self) -> None:
         result = train_models(dataset(), CONFIG)
         plan, matches = future_fixture(result)

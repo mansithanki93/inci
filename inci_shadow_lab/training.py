@@ -197,7 +197,9 @@ class TradeHorizonTarget:
             FillOutcome.BOOK_OUTSIDE_WINDOW,
             FillOutcome.EMPTY_DEPTH,
         }
-        if no_fill != (self.label_status is LabelStatus.NO_FILL):
+        # Execution outcome is longitudinal; a fill may occur after an earlier
+        # decision-relative horizon and is therefore NO_FILL only at that target.
+        if no_fill and self.label_status is not LabelStatus.NO_FILL:
             raise TrainingError("no_fill_target_mismatch")
         if self.label_status is LabelStatus.AVAILABLE:
             if self.net_pnl is None:
@@ -293,6 +295,8 @@ class CompletedMatchInput:
     surface: str
     artifact_digests: tuple[tuple[str, str], ...]
     terminal: Terminal
+    terminal_received_at: datetime
+    training_available_at: datetime
     adaptive_rows: tuple[AdaptiveTrainingRow, ...]
     trade_rows: tuple[TradeTrainingRow, ...]
 
@@ -809,6 +813,16 @@ def _validate_dataset(dataset: TrainingDataset) -> tuple[CompletedMatchInput, ..
             raise TrainingError("completed_terminal_required")
         if item.terminal.ended_at <= started_at:
             raise TrainingError("terminal_time_invalid")
+        terminal_received_at = _utc(
+            item.terminal_received_at, "terminal_received_at",
+        )
+        if terminal_received_at < item.terminal.ended_at:
+            raise TrainingError("terminal_receipt_time_invalid")
+        training_available_at = _utc(
+            item.training_available_at, "training_available_at",
+        )
+        if training_available_at < terminal_received_at:
+            raise TrainingError("training_availability_time_invalid")
         if type(item.adaptive_rows) is not tuple or type(item.trade_rows) is not tuple:
             raise TrainingError("match_rows_invalid")
         if not item.adaptive_rows and not item.trade_rows:
@@ -853,7 +867,13 @@ def _validate_dataset(dataset: TrainingDataset) -> tuple[CompletedMatchInput, ..
             probability = _decimal(row.point_probability_a, "point_probability_a")
             if probability <= 0 or probability >= 1:
                 raise TrainingError("point_probability_invalid")
-            expected_surprise = (_ONE if row.point_winner is PlayerSide.A else _ZERO) - probability
+            with localcontext() as context:
+                context.prec = _PRECISION
+                context.rounding = ROUND_HALF_EVEN
+                expected_surprise = +(
+                    (_ONE if row.point_winner is PlayerSide.A else _ZERO)
+                    - probability
+                )
             if row.features[surprise_index] != expected_surprise:
                 raise TrainingError("adaptive_surprise_feature_mismatch")
             prematch_probability = _decimal(row.prematch_probability, "prematch_probability")
@@ -905,8 +925,12 @@ def _validate_dataset(dataset: TrainingDataset) -> tuple[CompletedMatchInput, ..
             if len(action_times_inferred) != 1:
                 raise TrainingError("horizon_observation_order_invalid")
             action_at = next(iter(action_times_inferred))
-            if not (started_at <= action_at < item.terminal.ended_at):
+            if not (started_at <= action_at < terminal_received_at):
                 raise TrainingError("trade_action_time_not_causal")
+        if item.trade_rows and training_available_at < max(
+            row.target_at for row in item.trade_rows
+        ):
+            raise TrainingError("training_availability_before_target")
         matches.append(item)
     return tuple(sorted(matches, key=lambda match: (match.started_at, match.match_id)))
 
@@ -924,9 +948,9 @@ def partition_matches(dataset: TrainingDataset, config: TrainingConfig) -> Match
     train = matches[:train_end]
     validation = matches[train_end:validation_end]
     test = matches[validation_end:]
-    if max(item.terminal.ended_at for item in train) >= min(item.started_at for item in validation):
+    if max(item.training_available_at for item in train) >= min(item.started_at for item in validation):
         raise TrainingError("train_validation_time_overlap")
-    if max(item.terminal.ended_at for item in validation) >= min(item.started_at for item in test):
+    if max(item.training_available_at for item in validation) >= min(item.started_at for item in test):
         raise TrainingError("validation_test_time_overlap")
     values = {
         "train": tuple(item.match_id for item in train),
@@ -1375,7 +1399,7 @@ def _train_models_in_context(dataset: TrainingDataset, config: TrainingConfig) -
     source_matches = train + validation
     input_digest = digest("training_inputs", source_matches)
     selection_digest = digest("selection_training_inputs", train)
-    selection_cutoff = max(match.terminal.ended_at for match in train)
+    selection_cutoff = max(match.training_available_at for match in train)
     if selection_cutoff >= min(match.started_at for match in validation):
         raise TrainingError("selection_artifact_not_pre_validation")
     candidate_scores: dict[Decimal, dict[str, Decimal]] = {}
@@ -1413,7 +1437,7 @@ def _train_models_in_context(dataset: TrainingDataset, config: TrainingConfig) -
         for head_name in ALL_HEADS
     )
     selected_l2 = {selection.head_name: selection.chosen_l2 for selection in selections}
-    cutoff = max(match.terminal.ended_at for match in validation)
+    cutoff = max(match.training_available_at for match in validation)
     adaptive = _adaptive_artifact(
         source_matches,
         cutoff=cutoff,

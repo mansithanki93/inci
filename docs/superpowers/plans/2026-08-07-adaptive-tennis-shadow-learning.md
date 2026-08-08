@@ -84,7 +84,7 @@ order-capable code.
 
 1. Write failing tests with fake HTTP sessions and clocks for exact URL/method,
    auth-header redaction, response bounds, content type, redirects, timeout,
-   429 handling, fixed 30-second cadence, UTC day rollover, durable 900/day
+   429 handling, fixed 30-second cadence, UTC day rollover, durable 90/day
    budget, restart recovery, and quota consumption on attempted requests.
 2. Confirm failure, then implement a narrow client exposing only
    `get_match()`/`get_score()` and a poller whose interval constant is exactly
@@ -259,7 +259,7 @@ order-capable code.
    GET-only transport modules.
 2. Implement/fix the boundary until the test passes.
 3. Document environment variables without values, binding format, free-plan
-   900-call/7.5-hour implication, data limitations, collection, labeling,
+   90-call/44.5-minute implication, data limitations, collection, labeling,
    retraining, reports, and the fact that paper results are not proof of real
    trading profitability.
 4. Add a `--dry-run` smoke path that validates configuration without consuming a

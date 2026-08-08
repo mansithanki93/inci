@@ -7,7 +7,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from inci_shadow_lab.contracts import ActionKind, Binding
+from inci_shadow_lab.canonical import record_id
+from inci_shadow_lab.contracts import ActionKind, Binding, FillOutcome, LabelStatus
 from inci_shadow_lab.kalshi_public import (
     KalshiMarket,
     KalshiSettlement,
@@ -56,7 +57,7 @@ def _complete_without_opportunities(root: Path) -> None:
     runtime = _runtime(root)
     runtime.start(match())
     runtime.reconcile_settlement(
-        markets=(),
+        markets=_final_markets(),
         terminal_payload=completed_match_payload(),
         terminal_received_at=START + timedelta(seconds=400),
     )
@@ -118,8 +119,10 @@ def _final_markets() -> tuple[KalshiMarket, KalshiMarket]:
     )
 
 
-def _complete_with_delayed_execution(root: Path) -> None:
-    runtime = _runtime(root, latency=timedelta(seconds=2))
+def _complete_with_delayed_execution(
+    root: Path, *, latency_seconds: int = 2, execution_seconds: int = 33,
+) -> None:
+    runtime = _runtime(root, latency=timedelta(seconds=latency_seconds))
     runtime.start(match())
     runtime.collect_once(
         snapshot("0", 0),
@@ -138,7 +141,7 @@ def _complete_with_delayed_execution(root: Path) -> None:
     runtime.complete_execution(
         pending,
         execution_books=priced_books(
-            33, ask_a="0.60", ask_b="0.40", prefix="execution"
+            execution_seconds, ask_a="0.60", ask_b="0.40", prefix="execution"
         ),
     )
     runtime.label_horizons(
@@ -197,6 +200,36 @@ class DatasetBuilderTests(unittest.TestCase):
             self.assertEqual(completed.adaptive_rows, ())
             self.assertEqual(completed.trade_rows, ())
             self.assertEqual(completed.terminal.result.value, "a")
+            self.assertEqual(
+                completed.terminal_received_at,
+                START + timedelta(seconds=400),
+            )
+            self.assertEqual(
+                completed.training_available_at,
+                START + timedelta(days=1),
+            )
+
+    def test_provider_terminal_without_authoritative_pair_is_not_trainable(self) -> None:
+        from inci_shadow_lab.dataset_builder import (
+            DatasetBuilderError,
+            verify_and_build_match,
+        )
+        from inci_shadow_lab.replay import ReplayVerifier
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = _runtime(root)
+            runtime.start(match())
+            runtime.reconcile_settlement(
+                markets=(), terminal_payload=completed_match_payload(),
+                terminal_received_at=START + timedelta(seconds=400),
+            )
+            runtime.store.close()
+            self.assertEqual(ReplayVerifier(root).verify().settlement_label_count, 0)
+            with self.assertRaisesRegex(
+                DatasetBuilderError, "authoritative_settlement_required",
+            ):
+                verify_and_build_match(root)
 
     def test_builds_adaptive_and_buy_horizon_rows_only_from_linked_evidence(self) -> None:
         from inci_shadow_lab.dataset_builder import verify_and_build_match
@@ -242,6 +275,95 @@ class DatasetBuilderTests(unittest.TestCase):
                     for row in completed.trade_rows
                 )
             )
+
+    def test_replay_and_dataset_require_wait_at_every_horizon(self) -> None:
+        from inci_shadow_lab.dataset_builder import (
+            DatasetBuilderError,
+            _build_completed,
+        )
+        from inci_shadow_lab.replay import ReplayVerifier
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            forged = root / "forged"
+            _complete_with_one_opportunity(source)
+            with JsonlStore(source) as store:
+                wait_id = next(
+                    row["record_id"]
+                    for row in store.records("derived_actions")
+                    if row["action"] == "wait"
+                )
+                labels = tuple(store.records("derived_horizon_labels"))
+                horizon_intent = next(
+                    row
+                    for row in store.records("derived_reconciliation_intents")
+                    if row["kind"] == "horizon"
+                )
+                old_intent_id = horizon_intent["record_id"]
+                wait_label_ids = {
+                    row["record_id"] for row in labels
+                    if row["action_id"] == wait_id
+                }
+                payload = {
+                    key: value for key, value in horizon_intent.items()
+                    if key != "record_id"
+                }
+                payload["action_ids"] = [
+                    value for value in payload["action_ids"] if value != wait_id
+                ]
+                payload["label_ids"] = [
+                    value for value in payload["label_ids"]
+                    if value not in wait_label_ids
+                ]
+                new_intent = {
+                    "record_id": record_id("label_reconciliation_intent", payload),
+                    **payload,
+                }
+                streams = tuple(
+                    path.stem
+                    for category in ("raw", "derived")
+                    for path in sorted((source / category).glob("*.jsonl"))
+                )
+                rows = {
+                    stream: tuple(store.records(stream)) for stream in streams
+                }
+            with JsonlStore(forged) as store:
+                for stream in streams:
+                    for row in rows[stream]:
+                        if (
+                            stream == "derived_horizon_labels"
+                            and row["action_id"] == wait_id
+                        ):
+                            continue
+                        if (
+                            stream == "derived_reconciliation_intents"
+                            and row["record_id"] == old_intent_id
+                        ):
+                            store.append(stream, new_intent)
+                            continue
+                        if (
+                            stream == "derived_reconciliation_completions"
+                            and row["intent_id"] == old_intent_id
+                        ):
+                            completion = {"intent_id": new_intent["record_id"]}
+                            store.append(stream, {
+                                "record_id": record_id(
+                                    "label_reconciliation_completion", completion,
+                                ),
+                                **completion,
+                            })
+                            continue
+                        store.append(stream, row)
+            with self.assertRaisesRegex(
+                ValueError, "horizon_action_coverage_invalid",
+            ):
+                ReplayVerifier(forged).verify()
+            with JsonlStore(forged) as store:
+                with self.assertRaisesRegex(
+                    DatasetBuilderError, "all_wait_horizon_labels_required",
+                ):
+                    _build_completed(store)
 
     def test_dataset_keeps_verified_nonterminal_store_as_active(self) -> None:
         from inci_shadow_lab.dataset_builder import build_training_dataset
@@ -302,6 +424,28 @@ class DatasetBuilderTests(unittest.TestCase):
                     == row.decision_at + timedelta(seconds=row.horizon_seconds)
                     for row in completed.trade_rows
                 )
+            )
+
+    def test_fill_after_30_seconds_is_no_fill_only_for_that_horizon(self) -> None:
+        from inci_shadow_lab.dataset_builder import verify_and_build_match
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _complete_with_delayed_execution(
+                root, latency_seconds=31, execution_seconds=62,
+            )
+
+            completed = verify_and_build_match(root)
+
+            thirty_second = tuple(
+                row for row in completed.trade_rows if row.horizon_seconds == 30
+            )
+            self.assertEqual(len(thirty_second), 2)
+            self.assertTrue(
+                all(row.label_status is LabelStatus.NO_FILL for row in thirty_second)
+            )
+            self.assertTrue(
+                all(row.fill_outcome is FillOutcome.FILLED for row in thirty_second)
             )
 
 

@@ -278,7 +278,7 @@ class SealedTestEvidence:
             for row in match.trade_rows
         ):
             raise ReportError("sealed_test_candidate_not_pre_decision")
-        latest_terminal = max(match.terminal.ended_at for match in validated)
+        latest_terminal = max(match.training_available_at for match in validated)
         if (
             self.label_read_intent.raw_evidence_sealed_at < latest_terminal
             or intent_at <= latest_terminal

@@ -162,6 +162,8 @@ def completed_match(index: int) -> CompletedMatchInput:
         surface="HARD" if index % 3 else "CLAY",
         artifact_digests=PINS,
         terminal=terminal,
+        terminal_received_at=terminal.ended_at,
+        training_available_at=terminal.ended_at,
         adaptive_rows=(
             adaptive_row(match_id, 0, winner_a=winner_a, conservation=index % 3 == 0),
             adaptive_row(match_id, 1, winner_a=winner_a),
@@ -212,6 +214,23 @@ class PartitionTests(unittest.TestCase):
         matches = list(dataset().matches)
         matches[3] = replace(matches[3], terminal=replace(matches[3].terminal, ended_at=matches[4].started_at + timedelta(hours=1)))
         with self.assertRaises(TrainingError):
+            partition_matches(TrainingDataset(tuple(matches), ()), CONFIG)
+
+    def test_partition_boundaries_include_late_horizon_label_availability(self) -> None:
+        matches = list(dataset().matches)
+        matches[3] = replace(
+            matches[3],
+            training_available_at=matches[4].started_at + timedelta(seconds=1),
+        )
+        with self.assertRaisesRegex(TrainingError, "train_validation_time_overlap"):
+            partition_matches(TrainingDataset(tuple(matches), ()), CONFIG)
+
+        matches = list(dataset().matches)
+        matches[5] = replace(
+            matches[5],
+            training_available_at=matches[6].started_at + timedelta(seconds=1),
+        )
+        with self.assertRaisesRegex(TrainingError, "validation_test_time_overlap"):
             partition_matches(TrainingDataset(tuple(matches), ()), CONFIG)
 
 
@@ -454,8 +473,60 @@ class TrainingInputTests(unittest.TestCase):
             )
             for row in first.trade_rows
         )
-        matches[0] = replace(first, trade_rows=rows)
+        matches[0] = replace(
+            first, trade_rows=rows,
+            training_available_at=max(row.target_at for row in rows),
+        )
         train_models(TrainingDataset(tuple(matches), ()), CONFIG)
+
+    def test_delayed_terminal_uses_receipt_time_for_action_causality(self) -> None:
+        matches = list(dataset().matches)
+        first = matches[0]
+        received_at = first.terminal.ended_at + timedelta(seconds=10)
+        available_at = received_at + timedelta(seconds=400)
+        before_receipt = first.terminal.ended_at + timedelta(seconds=5)
+        allowed = tuple(
+            with_decision(row, before_receipt) for row in first.trade_rows
+        )
+        matches[0] = replace(
+            first, terminal_received_at=received_at,
+            training_available_at=available_at, trade_rows=allowed,
+        )
+        train_models(TrainingDataset(tuple(matches), ()), CONFIG)
+
+        after_receipt = received_at + timedelta(seconds=1)
+        rejected = tuple(
+            with_decision(row, after_receipt) for row in first.trade_rows
+        )
+        matches[0] = replace(
+            first, terminal_received_at=received_at,
+            training_available_at=available_at, trade_rows=rejected,
+        )
+        with self.assertRaisesRegex(TrainingError, "trade_action_time_not_causal"):
+            train_models(TrainingDataset(tuple(matches), ()), CONFIG)
+
+    def test_surprise_validation_is_independent_of_ambient_decimal_precision(self) -> None:
+        matches = list(dataset().matches)
+        first = matches[0]
+        row = first.adaptive_rows[0]
+        probability = Decimal(
+            "0.52448553299652965858159909934751230123186428088598"
+        )
+        with localcontext() as context:
+            context.prec = 50
+            surprise = Decimal("1") - probability
+        features = list(row.features)
+        features[ADAPTIVE_FEATURE_ORDER.index("surprise_a")] = surprise
+        changed = replace(
+            row, point_probability_a=probability, features=tuple(features),
+        )
+        matches[0] = replace(
+            first, adaptive_rows=(changed,) + first.adaptive_rows[1:],
+        )
+
+        with localcontext() as context:
+            context.prec = 8
+            partition_matches(TrainingDataset(tuple(matches), ()), CONFIG)
 
     def test_action_predictors_are_frozen_across_horizon_targets(self) -> None:
         matches = list(dataset().matches)

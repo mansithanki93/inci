@@ -8,7 +8,7 @@ from pathlib import Path
 import unittest
 
 from fees import fee_usd
-from inci_shadow_lab.canonical import canonical_json
+from inci_shadow_lab.canonical import canonical_json, record_id, to_primitive
 from inci_shadow_lab.contracts import ActionKind, Binding, BookLevel, MarketBook
 from inci_shadow_lab.paper_broker import PaperBroker, PaperBrokerError
 
@@ -115,6 +115,14 @@ class PaperBrokerTests(unittest.TestCase):
                 )
                 fill = result.fills[0]
                 serialized = json.loads(canonical_json(fill))
+                fill_payload = {
+                    key: value
+                    for key, value in to_primitive(fill).items()
+                    if key != "record_id"
+                }
+                self.assertEqual(
+                    fill.record_id, record_id("paper_fill", fill_payload),
+                )
 
                 self.assertEqual(fill.market_ticker, "PLAYER-A")
                 self.assertEqual(fill.causal_target_at, DECIDED_AT + timedelta(seconds=5))

@@ -101,8 +101,9 @@ class CapabilityBoundaryTests(unittest.TestCase):
         for required in (
             "NO_EDGE_CLAIM",
             "LIVETENNISAPI_KEY",
-            "900",
-            "7.5 hours",
+            "100 requests/day",
+            "90 requests",
+            "44.5 minutes",
             "30 seconds",
             "ATP/WTA",
             "best-of-three",

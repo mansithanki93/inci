@@ -28,6 +28,7 @@ REQUEST_TIMEOUT_S = 10.0
 MAX_RESPONSE_BYTES = 1_000_000
 _UTC = timezone.utc
 _ONE = Decimal("1")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _LIFECYCLES = frozenset({
     "initialized", "inactive", "active", "closed", "determined",
     "disputed", "amended", "finalized",
@@ -79,6 +80,67 @@ class KalshiMarket:
     def raw_digest(self) -> str:
         """Alias that makes raw-evidence provenance explicit to callers."""
         return self.source_digest
+
+
+def validate_market_evidence(market: object) -> None:
+    """Validate a normalized public-market value at every injection boundary."""
+    if type(market) is not KalshiMarket:
+        raise KalshiPublicResponseError("kalshi_market_evidence_invalid")
+    if (
+        type(market.record_id) is not str
+        or not market.record_id
+        or type(market.market_ticker) is not str
+        or not market.market_ticker
+        or type(market.event_ticker) is not str
+        or not market.event_ticker
+        or type(market.lifecycle) is not str
+        or market.lifecycle not in _LIFECYCLES
+        or type(market.source_digest) is not str
+        or _SHA256.fullmatch(market.source_digest) is None
+        or not isinstance(market.captured_at, datetime)
+        or market.captured_at.tzinfo is None
+        or market.captured_at.utcoffset() is None
+        or market.captured_at.utcoffset().total_seconds() != 0
+        or type(market.settlement) is not KalshiSettlement
+        or type(market.settlement.state) is not SettlementState
+    ):
+        raise KalshiPublicResponseError("kalshi_market_evidence_invalid")
+    settlement = market.settlement
+    if settlement.yes_payout is not None and type(settlement.yes_payout) is not Decimal:
+        raise KalshiPublicResponseError("kalshi_market_evidence_invalid")
+    if settlement.settled_at is not None and (
+        not isinstance(settlement.settled_at, datetime)
+        or settlement.settled_at.tzinfo is None
+        or settlement.settled_at.utcoffset() is None
+        or settlement.settled_at.utcoffset().total_seconds() != 0
+        or settlement.settled_at > market.captured_at
+    ):
+        raise KalshiPublicResponseError("kalshi_market_evidence_invalid")
+    if market.lifecycle == "finalized":
+        if settlement.settled_at is None:
+            raise KalshiPublicResponseError("kalshi_market_evidence_invalid")
+        if settlement.state is SettlementState.FINALIZED:
+            if (
+                type(settlement.yes_payout) is not Decimal
+                or not settlement.yes_payout.is_finite()
+                or settlement.yes_payout not in {Decimal("0"), _ONE}
+            ):
+                raise KalshiPublicResponseError("kalshi_market_evidence_invalid")
+        elif settlement.state is SettlementState.VOID:
+            if settlement.yes_payout is not None:
+                raise KalshiPublicResponseError("kalshi_market_evidence_invalid")
+        else:
+            raise KalshiPublicResponseError("kalshi_market_evidence_invalid")
+        return
+    if (
+        settlement.state is not SettlementState.UNRESOLVED
+        or settlement.yes_payout is not None
+        or (
+            settlement.settled_at is not None
+            and market.lifecycle not in {"determined", "disputed", "amended"}
+        )
+    ):
+        raise KalshiPublicResponseError("kalshi_market_evidence_invalid")
 
 
 class _Response(Protocol):
