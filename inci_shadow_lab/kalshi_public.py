@@ -15,6 +15,7 @@ from enum import Enum
 from hashlib import sha256
 import json
 import re
+import requests as _requests
 from typing import Any, Protocol
 from urllib.parse import quote
 
@@ -322,11 +323,31 @@ def _settlement(market: Mapping[str, Any], lifecycle: str, captured_at: datetime
 class KalshiPublicTransport:
     """The two public, unauthenticated Kalshi Trade API v2 read routes."""
 
-    __slots__ = ("_clock", "_session")
+    __slots__ = ("_clock", "_owns_session", "_session")
 
-    def __init__(self, *, session: _Session, clock: Callable[[], datetime] = _utc_now) -> None:
-        self._session = session
+    def __init__(self, *, session: _Session | None = None, clock: Callable[[], datetime] = _utc_now) -> None:
+        if session is None:
+            owned = _requests.Session()
+            # Public market data must never inherit netrc credentials or other
+            # ambient authentication from the operator's machine.
+            owned.trust_env = False
+            self._session = owned
+            self._owns_session = True
+        else:
+            self._session = session
+            self._owns_session = False
         self._clock = clock
+
+    def __enter__(self) -> "KalshiPublicTransport":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._owns_session:
+            self._owns_session = False
+            try:
+                self._session.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
 
     def get_market(self, ticker: str) -> KalshiMarket:
         """Read and normalize one public market lifecycle/settlement snapshot."""

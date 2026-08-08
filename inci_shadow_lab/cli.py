@@ -1,8 +1,9 @@
-"""Small explicit command surface; command handlers never create network clients."""
+"""Paper-only operator commands with optional test-time handler injection."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from collections.abc import Callable, Mapping
@@ -22,25 +23,354 @@ def _parser() -> argparse.ArgumentParser:
     for command in COMMANDS:
         child = subparsers.add_parser(command)
         child.add_argument("--store", required=True)
+        if command == "init-store":
+            child.add_argument("--bootstrap-cutoff", dest="bootstrap_cutoff")
+            child.add_argument("--artifact-dir", dest="artifact_dir")
         if command != "init-store":
             child.add_argument("--dry-run", action="store_true")
+        if command == "validate-binding":
+            child.add_argument("--binding")
+            child.add_argument("--binding-spec", dest="binding_spec")
+            child.add_argument("--match-json")
+        elif command == "train-prematch":
+            child.add_argument("--csv")
+            child.add_argument("--cutoff")
+            child.add_argument("--output")
+        elif command in {"collect", "label-horizons", "reconcile-settlement"}:
+            child.add_argument("--binding")
+            child.add_argument("--prematch-artifact", dest="prematch_artifact")
+            child.add_argument("--adaptive-artifact", dest="adaptive_artifact")
+            child.add_argument("--trade-artifact", dest="trade_artifact")
+            child.add_argument("--training-result", dest="training_result")
+            child.add_argument("--latency-ms", dest="latency_ms", type=int, default=500)
+            child.add_argument("--max-staleness-ms", dest="max_staleness_ms", type=int, default=5_000)
+            if command == "collect":
+                from .live_tennis_transport import DEFAULT_DAILY_BUDGET
+
+                child.add_argument(
+                    "--poll-count", dest="poll_count", type=int,
+                    default=DEFAULT_DAILY_BUDGET - 1,
+                )
+        elif command in {"train-adaptive", "train-trade-value"}:
+            child.add_argument("--match-store", dest="match_stores", action="append")
+            child.add_argument("--output")
+            child.add_argument("--min-train-matches", dest="min_train_matches", type=int, default=30)
+            child.add_argument("--validation-matches", dest="validation_matches", type=int, default=10)
+            child.add_argument("--test-matches", dest="test_matches", type=int, default=10)
+            child.add_argument("--iterations", type=int, default=200)
+            child.add_argument("--l2", dest="l2_candidates", action="append")
+        elif command == "evaluate":
+            child.add_argument("--enroll", action="store_true")
+            child.add_argument("--training-result", dest="training_result")
+            child.add_argument("--prematch-artifact", dest="prematch_artifact")
+            child.add_argument("--future-matches-json", dest="future_matches_json")
+            child.add_argument("--cohort-plan", dest="cohort_plan")
+            child.add_argument("--match-store", dest="match_stores", action="append")
+            child.add_argument("--output")
+            child.add_argument("--bootstrap-iterations", dest="bootstrap_iterations", type=int, default=1_000)
+        elif command == "report":
+            child.add_argument("--evaluation-report", dest="evaluation_report")
     return parser
 
 
 CommandHandler = Callable[[Path], object]
 
 
-def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, handlers: Mapping[str, CommandHandler] | None = None) -> int:
+def _required(args: argparse.Namespace, name: str) -> str:
+    value = getattr(args, name)
+    if type(value) is not str or not value:
+        _parser().error(f"{args.command} requires --{name.replace('_', '-')}")
+    return value
+
+
+def _validate_binding_command(args: argparse.Namespace, *, publish: bool = True) -> str:
+    from .live_tennis import normalize_match
+    from .operator_io import (
+        load_binding,
+        load_binding_spec,
+        load_plain_json,
+        write_operator_json,
+    )
+    from .runtime import validate_binding
+
+    binding_path = Path(_required(args, "binding"))
+    if args.binding_spec is None:
+        binding = load_binding(binding_path)
+    else:
+        if type(args.binding_spec) is not str or not args.binding_spec:
+            _parser().error("validate-binding requires a nonempty --binding-spec")
+        if publish and binding_path.exists():
+            raise ValueError("binding_output_already_exists")
+        binding = load_binding_spec(args.binding_spec)
+    match = normalize_match(load_plain_json(_required(args, "match_json")))
+    if match is None:
+        raise ValueError("match_json_not_eligible")
+    validate_binding(binding, match)
+    if args.binding_spec is not None and publish:
+        write_operator_json(binding_path, binding)
+    return f"binding_digest={binding.reviewed_digest}"
+
+
+def _train_prematch_command(args: argparse.Namespace, *, publish: bool = True) -> str:
+    from .operator_io import parse_utc, write_operator_json
+    from .prematch import parse_historical_csv, train_prematch
+
+    try:
+        raw = Path(_required(args, "csv")).read_bytes()
+    except OSError as error:
+        raise ValueError("prematch_csv_unavailable") from error
+    artifact = train_prematch(
+        parse_historical_csv(raw),
+        cutoff=parse_utc(_required(args, "cutoff"), "cutoff"),
+    )
+    output = _required(args, "output")
+    if publish:
+        write_operator_json(output, artifact)
+    return f"artifact_digest={artifact.artifact_digest}"
+
+
+def _collect_command(args: argparse.Namespace, root: Path, services: object | None) -> str:
+    from .operator import OperatorServices, collect
+
+    dependencies = OperatorServices() if services is None else services
+    if type(args.poll_count) is not int:
+        _parser().error("collect requires --poll-count between 1 and 89")
+    adaptive_path, trade_path, training_result_path = _runtime_model_paths(args)
+    observations, opportunities = collect(
+        store_root=root,
+        binding_path=Path(_required(args, "binding")),
+        prematch_path=Path(_required(args, "prematch_artifact")),
+        adaptive_path=adaptive_path,
+        trade_path=trade_path,
+        training_result_path=training_result_path,
+        poll_count=args.poll_count,
+        latency_ms=args.latency_ms,
+        max_staleness_ms=args.max_staleness_ms,
+        services=dependencies,  # type: ignore[arg-type]
+    )
+    return f"observations={observations}; opportunities={opportunities}"
+
+
+def _post_collection_command(args: argparse.Namespace, root: Path, services: object | None) -> str:
+    from .operator import OperatorServices, label_horizons, reconcile_settlement
+
+    dependencies = OperatorServices() if services is None else services
+    adaptive_path, trade_path, training_result_path = _runtime_model_paths(args)
+    inputs = {
+        "store_root": root,
+        "binding_path": Path(_required(args, "binding")),
+        "prematch_path": Path(_required(args, "prematch_artifact")),
+        "adaptive_path": adaptive_path,
+        "trade_path": trade_path,
+        "training_result_path": training_result_path,
+        "latency_ms": args.latency_ms,
+        "max_staleness_ms": args.max_staleness_ms,
+        "services": dependencies,
+    }
+    count = (
+        label_horizons(**inputs)  # type: ignore[arg-type]
+        if args.command == "label-horizons"
+        else reconcile_settlement(**inputs)  # type: ignore[arg-type]
+    )
+    return f"labels={count}"
+
+
+def _runtime_model_paths(args: argparse.Namespace) -> tuple[Path | None, Path | None, Path | None]:
+    training_result = getattr(args, "training_result", None)
+    adaptive = getattr(args, "adaptive_artifact", None)
+    trade = getattr(args, "trade_artifact", None)
+    if type(training_result) is str and training_result:
+        if adaptive is not None or trade is not None:
+            _parser().error(f"{args.command} accepts either --training-result or standalone bootstrap artifacts")
+        return None, None, Path(training_result)
+    return (
+        Path(_required(args, "adaptive_artifact")),
+        Path(_required(args, "trade_artifact")),
+        None,
+    )
+
+
+def _train_bundle_command(args: argparse.Namespace, root: Path) -> str:
+    from .operator import train_bundle
+
+    if type(args.match_stores) is not list or not args.match_stores:
+        _parser().error(f"{args.command} requires at least one --match-store")
+    candidates = ("0.01", "0.05", "0.2") if args.l2_candidates is None else tuple(args.l2_candidates)
+    result = train_bundle(
+        store_root=root,
+        match_roots=tuple(Path(value) for value in args.match_stores),
+        output_path=Path(_required(args, "output")),
+        min_train_matches=args.min_train_matches,
+        validation_matches=args.validation_matches,
+        test_matches=args.test_matches,
+        iterations=args.iterations,
+        l2_candidates=candidates,
+    )
+    return (
+        f"coherent_bundle_digest={result.artifacts.artifact_digest}; "
+        "coupled_adaptive_trade_bundle=true"
+    )
+
+
+def _evaluate_command(args: argparse.Namespace, root: Path, services: object | None) -> str:
+    from .operator import OperatorServices, enroll_evaluation, evaluate_future_once
+
+    dependencies = OperatorServices() if services is None else services
+    if args.enroll:
+        plan = enroll_evaluation(
+            training_result_path=Path(_required(args, "training_result")),
+            prematch_path=Path(_required(args, "prematch_artifact")),
+            future_matches_path=Path(_required(args, "future_matches_json")),
+            cohort_path=Path(_required(args, "cohort_plan")),
+            services=dependencies,  # type: ignore[arg-type]
+        )
+        return f"cohort_digest={plan.cohort_digest}; labels_not_read=true"
+    if type(args.match_stores) is not list or not args.match_stores:
+        _parser().error("evaluate requires at least one --match-store")
+    report = evaluate_future_once(
+        ledger_root=root,
+        training_result_path=Path(_required(args, "training_result")),
+        cohort_path=Path(_required(args, "cohort_plan")),
+        match_roots=tuple(Path(value) for value in args.match_stores),
+        output_path=Path(_required(args, "output")),
+        bootstrap_iterations=args.bootstrap_iterations,
+        services=dependencies,  # type: ignore[arg-type]
+    )
+    return f"report_digest={report.report_digest}; cohort_matches={report.cohort_match_count}"
+
+
+def _evaluation_report(path: str) -> str:
+    from .operator_io import load_evaluation_report
+
+    report = load_evaluation_report(path)
+    metrics = ",".join(f"{name}={value}" for name, value in report.metrics)
+    return (
+        f"report_digest={report.report_digest}; "
+        f"cohort_matches={report.cohort_match_count}; "
+        f"adaptive_samples={report.adaptive_sample_count}; "
+        f"adaptive_matches={report.adaptive_match_count}; "
+        f"trade_samples={report.trade_sample_count}; "
+        f"trade_matches={report.trade_match_count}; metrics={metrics}"
+    )
+
+
+def _dry_run_command(args: argparse.Namespace, root: Path) -> str:
+    """Validate every local input without opening a transport or writing state."""
+    if args.command == "validate-binding":
+        return _validate_binding_command(args, publish=False)
+    if args.command == "train-prematch":
+        return _train_prematch_command(args, publish=False)
+    if args.command in {"collect", "label-horizons", "reconcile-settlement"}:
+        from .live_tennis_transport import DEFAULT_DAILY_BUDGET
+        from .operator import _loaded_files
+
+        adaptive, trade, result = _runtime_model_paths(args)
+        _loaded_files(
+            Path(_required(args, "binding")),
+            Path(_required(args, "prematch_artifact")),
+            adaptive,
+            trade,
+            training_result_path=result,
+        )
+        if type(args.latency_ms) is not int or args.latency_ms < 0:
+            raise ValueError("latency_ms_invalid")
+        if type(args.max_staleness_ms) is not int or args.max_staleness_ms < 1:
+            raise ValueError("max_staleness_ms_invalid")
+        if args.command == "collect":
+            if type(args.poll_count) is not int or not 1 <= args.poll_count < DEFAULT_DAILY_BUDGET:
+                _parser().error("collect requires --poll-count between 1 and 89")
+        if args.command in {"collect", "reconcile-settlement"}:
+            key = os.environ.get("LIVETENNISAPI_KEY") or os.environ.get("LIVETENNIS_API_KEY")
+            if type(key) is not str or not key.strip():
+                raise ValueError("live_tennis_api_key_missing")
+        return "local inputs and canonical digests valid"
+    if args.command in {"train-adaptive", "train-trade-value"}:
+        from decimal import Decimal
+        from .dataset_builder import build_training_dataset
+        from .training import TrainingConfig, partition_matches
+
+        if type(args.match_stores) is not list or not args.match_stores:
+            _parser().error(f"{args.command} requires at least one --match-store")
+        _required(args, "output")
+        candidates = ("0.01", "0.05", "0.2") if args.l2_candidates is None else tuple(args.l2_candidates)
+        config = TrainingConfig(
+            min_train_matches=args.min_train_matches,
+            validation_matches=args.validation_matches,
+            test_matches=args.test_matches,
+            iterations=args.iterations,
+            l2_candidates=tuple(Decimal(value) for value in candidates),
+        )
+        dataset = build_training_dataset(tuple(Path(value) for value in args.match_stores))
+        partition_matches(dataset, config)
+        return "verified dataset and coupled training configuration valid"
+    if args.command == "evaluate":
+        from .operator import _raw_evidence_digest
+        from .operator_io import (
+            load_future_test_cohort,
+            load_prematch_artifact,
+            load_training_result,
+        )
+
+        load_training_result(_required(args, "training_result"))
+        if args.enroll:
+            load_prematch_artifact(_required(args, "prematch_artifact"))
+            # Reuse the full strict schema/cohort validation without publishing.
+            from .operator import OperatorServices, enroll_evaluation
+            enroll_evaluation(
+                training_result_path=Path(args.training_result),
+                prematch_path=Path(args.prematch_artifact),
+                future_matches_path=Path(_required(args, "future_matches_json")),
+                cohort_path=Path(_required(args, "cohort_plan")),
+                services=OperatorServices(),
+                publish=False,
+            )
+        else:
+            load_future_test_cohort(_required(args, "cohort_plan"))
+            _required(args, "output")
+            if type(args.match_stores) is not list or not args.match_stores:
+                _parser().error("evaluate requires at least one --match-store")
+            _raw_evidence_digest(tuple(Path(value) for value in args.match_stores))
+            if type(args.bootstrap_iterations) is not int or args.bootstrap_iterations < 1:
+                raise ValueError("bootstrap_iterations_invalid")
+        return "prospective evaluation inputs valid; labels not read"
+    if args.command == "report":
+        if args.evaluation_report:
+            return _evaluation_report(args.evaluation_report)
+        ReplayVerifier(root).verify()
+        return "replay evidence valid"
+    raise ValueError("dry_run_command_invalid")
+
+
+def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, handlers: Mapping[str, CommandHandler] | None = None, services: object | None = None) -> int:
     output = sys.stdout if stdout is None else stdout
     args = _parser().parse_args(argv)
     root = Path(args.store)
     if args.command == "init-store":
         with JsonlStore(root):
             pass
-        print(f"initialized {root}", file=output)
+        detail = ""
+        if args.bootstrap_cutoff is not None or args.artifact_dir is not None:
+            if type(args.bootstrap_cutoff) is not str or type(args.artifact_dir) is not str:
+                _parser().error("init-store requires both --bootstrap-cutoff and --artifact-dir")
+            from .adaptive import bootstrap_adaptive_artifact
+            from .operator_io import parse_utc, write_operator_json
+            from .training import bootstrap_trade_value_artifact
+
+            cutoff = parse_utc(args.bootstrap_cutoff, "bootstrap_cutoff")
+            artifact_dir = Path(args.artifact_dir)
+            adaptive = bootstrap_adaptive_artifact(cutoff=cutoff)
+            trade = bootstrap_trade_value_artifact(cutoff=cutoff)
+            write_operator_json(artifact_dir / "bootstrap-adaptive.json", adaptive)
+            write_operator_json(artifact_dir / "bootstrap-trade.json", trade)
+            detail = "; bootstrap artifacts published with NO_EDGE_CLAIM"
+        print(f"initialized {root}{detail}", file=output)
         return 0
     if args.dry_run:
-        print(f"{args.command}: {NO_EDGE_CLAIM}; dry-run uses no network or order capability", file=output)
+        detail = _dry_run_command(args, root)
+        print(f"{args.command}: {NO_EDGE_CLAIM}; {detail}; dry-run uses no network or order capability", file=output)
+        return 0
+    if args.command == "report" and args.evaluation_report:
+        print(f"report: {NO_EDGE_CLAIM}; {_evaluation_report(args.evaluation_report)}", file=output)
         return 0
     if args.command == "report":
         summary = ReplayVerifier(root).verify()
@@ -48,7 +378,22 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, han
         return 0
     handler = None if handlers is None else handlers.get(args.command)
     if handler is None:
-        _parser().error(f"{args.command} requires an injected paper-only command handler")
+        if args.command == "validate-binding":
+            detail = _validate_binding_command(args)
+        elif args.command == "train-prematch":
+            detail = _train_prematch_command(args)
+        elif args.command == "collect":
+            detail = _collect_command(args, root, services)
+        elif args.command in {"label-horizons", "reconcile-settlement"}:
+            detail = _post_collection_command(args, root, services)
+        elif args.command in {"train-adaptive", "train-trade-value"}:
+            detail = _train_bundle_command(args, root)
+        elif args.command == "evaluate":
+            detail = _evaluate_command(args, root, services)
+        else:
+            _parser().error(f"{args.command} requires an injected paper-only command handler")
+        print(f"{args.command}: {NO_EDGE_CLAIM}; {detail}", file=output)
+        return 0
     result = handler(root)
     if type(result) is int and result != 0:
         return result

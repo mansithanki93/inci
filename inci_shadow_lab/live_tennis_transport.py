@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import requests as _requests
 import time
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -21,8 +22,8 @@ BASE_URL = "https://api.livetennisapi.com/api/public/v1"
 POLL_INTERVAL_S = 30
 REQUEST_TIMEOUT_S = 10.0
 MAX_RESPONSE_BYTES = 1_000_000
-FREE_DAILY_LIMIT = 1_000
-FREE_DAILY_RESERVE = 100
+FREE_DAILY_LIMIT = 100
+FREE_DAILY_RESERVE = 10
 DEFAULT_DAILY_BUDGET = FREE_DAILY_LIMIT - FREE_DAILY_RESERVE
 _QUOTA_STREAM = "raw_live_tennis_quota_attempts"
 _UTC = timezone.utc
@@ -127,12 +128,12 @@ def _close_response(response: _Response) -> None:
 class LiveTennisTransport:
     """The two allowlisted Live Tennis GET routes with durable attempt accounting."""
 
-    __slots__ = ("_api_key", "_clock", "_daily_budget", "_ledger_root", "_lock_path", "_session")
+    __slots__ = ("_api_key", "_clock", "_daily_budget", "_ledger_root", "_lock_path", "_owns_session", "_session")
 
     def __init__(
         self,
         *,
-        session: _Session,
+        session: _Session | None = None,
         ledger_root: Path | str,
         api_key: str | None = None,
         clock: Callable[[], datetime] = _utc_now,
@@ -150,14 +151,36 @@ class LiveTennisTransport:
         self._api_key = resolved_key.strip()
         self._clock = clock
         self._daily_budget = daily_budget
-        self._session = session
+        if session is None:
+            owned = _requests.Session()
+            # Do not consult netrc or ambient credential helpers.  In
+            # particular, the public Kalshi sibling transport must remain
+            # credential-blind, and the same safe default is used here.
+            owned.trust_env = False
+            self._session = owned
+            self._owns_session = True
+        else:
+            self._session = session
+            self._owns_session = False
         self._ledger_root = Path(ledger_root)
         with JsonlStore(self._ledger_root):
             pass
         self._lock_path = self._ledger_root / ".live_tennis_quota.lock"
 
     def close(self) -> None:
-        """Match the transport lifecycle; quota stores are opened per reservation."""
+        """Close only an internally-created HTTP session."""
+        if self._owns_session:
+            self._owns_session = False
+            try:
+                self._session.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+    def __enter__(self) -> "LiveTennisTransport":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @contextmanager
     def _locked_ledger(self):

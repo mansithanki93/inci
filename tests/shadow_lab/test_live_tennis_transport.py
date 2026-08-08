@@ -234,8 +234,8 @@ class LiveTennisTransportTests(unittest.TestCase):
             self.assertEqual(reopened.quota_used(), 1)
             reopened.close()
 
-    def test_default_budget_stops_the_901st_attempt(self) -> None:
-        """A default above 900 would consume the 100-request operational reserve."""
+    def test_default_budget_stops_the_91st_attempt(self) -> None:
+        """A default above 90 would consume the 10-request operational reserve."""
         with tempfile.TemporaryDirectory() as directory:
             session = FakeSession()
             client = self.make_transport(Path(directory), session, FakeClock())
@@ -243,8 +243,8 @@ class LiveTennisTransportTests(unittest.TestCase):
                 client.get_score("match-7")
             with self.assertRaises(LiveTennisQuotaExceeded):
                 client.get_score("match-7")
-            self.assertEqual(client.quota_used(), 900)
-            self.assertEqual(len(session.calls), 900)
+            self.assertEqual(client.quota_used(), 90)
+            self.assertEqual(len(session.calls), 90)
             client.close()
 
     def test_utc_rollover_resets_only_the_current_days_budget(self) -> None:
