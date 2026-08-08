@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 
 from fees import fee_usd
@@ -40,6 +40,12 @@ def _duration(value: object, name: str) -> timedelta:
     if not isinstance(value, timedelta) or value < timedelta(0) or value.microseconds % 1_000 != 0:
         raise LabelError(f"{name}_invalid")
     return value
+
+
+def _aware(value: object, name: str) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise LabelError(f"{name}_must_be_aware")
+    return value.astimezone(timezone.utc)
 
 
 def _walk_bids(bids: tuple[BookLevel, ...], limit: Decimal) -> tuple[tuple[BookLevel, ...], Decimal, Decimal | None]:
@@ -152,8 +158,10 @@ class HorizonLabeler:
         actions: tuple[Action, ...],
         fills: tuple[Fill, ...],
         books: tuple[MarketBook, ...],
+        as_of: datetime,
         markets: tuple[KalshiMarket, ...] = (),
     ) -> tuple[HorizonLabel, ...]:
+        cutoff = _aware(as_of, "as_of")
         accepted_actions, by_action = _Evidence.actions(actions, fills)
         tickers = frozenset(fill.market_ticker for fill in by_action.values())
         accepted_books = _Evidence.books(books, tickers)
@@ -161,10 +169,18 @@ class HorizonLabeler:
         labels: list[HorizonLabel] = []
         for item in accepted_actions:
             if item.action is ActionKind.WAIT:
-                labels.extend(self._wait(item, horizon) for horizon in _HORIZONS)
+                labels.extend(
+                    self._wait(item, horizon)
+                    for horizon in _HORIZONS
+                    if item.decided_at + timedelta(seconds=horizon) + self._max_lateness <= cutoff
+                )
                 continue
             fill = by_action[item.record_id]
-            labels.extend(self._for_fill(item, fill, horizon, accepted_books, accepted_markets) for horizon in _HORIZONS)
+            labels.extend(
+                self._for_fill(item, fill, horizon, accepted_books, accepted_markets)
+                for horizon in _HORIZONS
+                if fill.filled_at + timedelta(seconds=horizon) + self._max_lateness <= cutoff
+            )
         return tuple(labels)
 
     def _wait(self, action: Action, horizon: int) -> HorizonLabel:

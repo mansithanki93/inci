@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 import unittest
+from unittest.mock import patch
 
 from inci_shadow_lab.contracts import (
     Action,
@@ -28,6 +29,7 @@ from inci_shadow_lab.labels import (
 UTC = timezone.utc
 DECIDED_AT = datetime(2026, 8, 7, 12, 0, tzinfo=UTC)
 FILL_AT = DECIDED_AT + timedelta(seconds=5)
+ALL_HORIZONS_DUE_AT = FILL_AT + timedelta(seconds=310)
 BUY_DIGEST = "a" * 64
 SELL_DIGEST = "b" * 64
 SETTLEMENT_DIGEST = "c" * 64
@@ -120,7 +122,7 @@ class HorizonLabelerTests(unittest.TestCase):
             book(30, record_id="at-30"),
             book(60, record_id="at-60"),
             book(300, record_id="at-300"),
-        ))
+        ), as_of=ALL_HORIZONS_DUE_AT)
 
         self.assertEqual([label.horizon_seconds for label in labels], [30, 60, 300])
         self.assertEqual([label.source_book_id for label in labels], ["at-30", "at-60", "at-300"])
@@ -133,7 +135,7 @@ class HorizonLabelerTests(unittest.TestCase):
             book(30, record_id="partial", bids=(("0.60", "1"), ("0.50", "1"))),
             book(60, record_id="full-60", bids=(("0.60", "3"),)),
             book(300, record_id="full-300", bids=(("0.60", "3"),)),
-        ))
+        ), as_of=ALL_HORIZONS_DUE_AT)
         partial = labels[0]
 
         self.assertEqual(partial.status.value, "partial")
@@ -152,23 +154,26 @@ class HorizonLabelerTests(unittest.TestCase):
 
     def test_missing_stale_closed_and_empty_books_are_censored_without_zero_pnl(self) -> None:
         """Replacing missing market evidence, closure, or empty bids with zero biases training targets."""
-        missing = self.labeler.label(actions=(action(),), fills=(fill(),), books=())
+        missing = self.labeler.label(
+            actions=(action(),), fills=(fill(),), books=(), as_of=ALL_HORIZONS_DUE_AT,
+        )
         stale = self.labeler.label(actions=(action(),), fills=(fill(),), books=(
             book(41, record_id="late"),
             book(60, record_id="at-60"),
             book(300, record_id="at-300"),
-        ))
+        ), as_of=ALL_HORIZONS_DUE_AT)
         empty = self.labeler.label(actions=(action(),), fills=(fill(),), books=(
             book(30, record_id="empty", bids=()),
             book(60, record_id="at-60"),
             book(300, record_id="at-300"),
-        ))
+        ), as_of=ALL_HORIZONS_DUE_AT)
         closed = self.labeler.label(
             actions=(action(),), fills=(fill(),), books=(),
             markets=(market(
                 lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None,
                 captured_at=FILL_AT + timedelta(seconds=30),
             ),),
+            as_of=ALL_HORIZONS_DUE_AT,
         )
 
         self.assertEqual((missing[0].status.value, missing[0].reason.value, missing[0].net_pnl), ("censored", "capture_gap", None))
@@ -186,6 +191,7 @@ class HorizonLabelerTests(unittest.TestCase):
         future = self.labeler.label(
             actions=(action(),), fills=(fill(),), books=(),
             markets=(market(lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None),),
+            as_of=ALL_HORIZONS_DUE_AT,
         )
         revised = self.labeler.label(
             actions=(action(),), fills=(fill(),), books=(),
@@ -199,6 +205,7 @@ class HorizonLabelerTests(unittest.TestCase):
                     payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=30),
                 ),
             ),
+            as_of=ALL_HORIZONS_DUE_AT,
         )
 
         self.assertEqual((future[0].reason, future[0].closure_market_id), (LabelReason.CAPTURE_GAP, None))
@@ -212,6 +219,7 @@ class HorizonLabelerTests(unittest.TestCase):
                 lifecycle="finalized", state=SettlementState.FINALIZED, payout=Decimal("1"),
                 settled_at=FILL_AT + timedelta(seconds=30), captured_at=FILL_AT + timedelta(seconds=35),
             ),),
+            as_of=ALL_HORIZONS_DUE_AT,
         )
         invalid_streams = (
             (
@@ -227,7 +235,10 @@ class HorizonLabelerTests(unittest.TestCase):
         self.assertEqual((finalized[0].reason, finalized[0].closure_market_id), (LabelReason.MARKET_CLOSED, "settlement-market"))
         for markets in invalid_streams:
             with self.subTest(markets=markets), self.assertRaises(LabelError):
-                self.labeler.label(actions=(action(),), fills=(fill(),), books=(), markets=markets)
+                self.labeler.label(
+                    actions=(action(),), fills=(fill(),), books=(), markets=markets,
+                    as_of=ALL_HORIZONS_DUE_AT,
+                )
 
     def test_no_fill_and_wait_do_not_create_a_fake_exit(self) -> None:
         """Converting an unfilled BUY or WAIT into a priced exit misstates action outcomes."""
@@ -236,6 +247,7 @@ class HorizonLabelerTests(unittest.TestCase):
             actions=(action(), action(ActionKind.WAIT)),
             fills=(no_fill,),
             books=(book(30, record_id="at-30"), book(60, record_id="at-60"), book(300, record_id="at-300")),
+            as_of=ALL_HORIZONS_DUE_AT,
         )
 
         self.assertEqual([(label.status.value, label.net_pnl, label.reason.value) for label in labels[:3]], [
@@ -259,7 +271,10 @@ class HorizonLabelerTests(unittest.TestCase):
         )
         for books in bad_inputs:
             with self.subTest(books=books), self.assertRaises(LabelError):
-                self.labeler.label(actions=(action(),), fills=(fill(),), books=books)
+                self.labeler.label(
+                    actions=(action(),), fills=(fill(),), books=books,
+                    as_of=ALL_HORIZONS_DUE_AT,
+                )
 
     def test_label_ids_and_pinned_decimal_economics_ignore_ambient_context(self) -> None:
         """Caller Decimal precision must not change replayed records or exact fee-inclusive P&L."""
@@ -271,7 +286,7 @@ class HorizonLabelerTests(unittest.TestCase):
                     book(30, record_id="at-30", bids=(("0.61", "3"),)),
                     book(60, record_id="at-60", bids=(("0.61", "3"),)),
                     book(300, record_id="at-300", bids=(("0.61", "3"),)),
-                ))
+                ), as_of=ALL_HORIZONS_DUE_AT)
                 observed.append((labels[0].record_id, labels[0].net_pnl, labels[0].sell_fee))
         self.assertEqual(observed[0], observed[1])
         self.assertEqual(observed[1], observed[2])
@@ -281,11 +296,87 @@ class HorizonLabelerTests(unittest.TestCase):
         """Different persisted window evidence must not collide under one append-only record ID."""
         short = HorizonLabeler(max_lateness=timedelta(seconds=1)).label(
             actions=(action(ActionKind.WAIT),), fills=(), books=(),
+            as_of=DECIDED_AT + timedelta(seconds=399),
         )
         long = HorizonLabeler(max_lateness=timedelta(seconds=99)).label(
             actions=(action(ActionKind.WAIT),), fills=(), books=(),
+            as_of=DECIDED_AT + timedelta(seconds=399),
         )
         self.assertNotEqual(short[0].record_id, long[0].record_id)
+
+    def test_early_calls_do_not_finalize_any_label_status(self) -> None:
+        """A pre-deadline call must not persist an outcome that later evidence could change."""
+        before_first_deadline = DECIDED_AT + timedelta(seconds=39)
+        filled_books = (
+            book(30, record_id="partial", bids=(("0.60", "1"),)),
+            book(60, record_id="at-60"),
+            book(300, record_id="at-300"),
+        )
+        cases = (
+            ((action(),), (fill(),), filled_books),
+            ((action(),), (fill(),), ()),
+            ((action(),), (fill(outcome=FillOutcome.EMPTY_DEPTH, quantity=Decimal("0")),), ()),
+            ((action(ActionKind.WAIT),), (), ()),
+        )
+
+        for actions, fills, books in cases:
+            with self.subTest(actions=actions, fills=fills, books=books):
+                try:
+                    labels = self.labeler.label(
+                        actions=actions, fills=fills, books=books, as_of=before_first_deadline,
+                    )
+                except TypeError as exc:
+                    self.fail(f"label() lacks the required as_of cutoff: {exc}")
+                self.assertEqual(labels, ())
+
+    def test_mixed_due_horizons_return_only_due_rows(self) -> None:
+        """Finalizing 300 seconds while only 30/60 are due leaks future evidence into training."""
+        labels = self.labeler.label(
+            actions=(action(),),
+            fills=(fill(),),
+            books=(
+                book(30, record_id="at-30"),
+                book(60, record_id="at-60"),
+                book(300, record_id="at-300"),
+            ),
+            as_of=FILL_AT + timedelta(seconds=70),
+        )
+
+        self.assertEqual([label.horizon_seconds for label in labels], [30, 60])
+        self.assertEqual([label.source_book_id for label in labels], ["at-30", "at-60"])
+
+    def test_explicit_aware_as_of_controls_finalization_without_an_ambient_clock(self) -> None:
+        """Replays must depend only on their supplied clock, never wall-clock execution time."""
+        class NoAmbientClock(datetime):
+            @classmethod
+            def now(cls, tz=None):  # type: ignore[no-untyped-def]
+                raise AssertionError("ambient clock used")
+
+        books = (
+            book(30, record_id="at-30"),
+            book(60, record_id="at-60"),
+            book(300, record_id="at-300"),
+        )
+        before_due = NoAmbientClock(2026, 8, 7, 12, 0, 39, tzinfo=UTC)
+        after_due = NoAmbientClock(2026, 8, 7, 12, 0, 45, tzinfo=UTC)
+
+        with patch("inci_shadow_lab.labels.datetime", NoAmbientClock):
+            self.assertEqual(
+                self.labeler.label(actions=(action(),), fills=(fill(),), books=books, as_of=before_due),
+                (),
+            )
+            labels = self.labeler.label(
+                actions=(action(),), fills=(fill(),), books=books, as_of=after_due,
+            )
+
+        self.assertEqual([label.horizon_seconds for label in labels], [30])
+
+    def test_as_of_must_be_an_aware_datetime(self) -> None:
+        """Naive or non-datetime cutoffs make due-horizon comparisons host-dependent."""
+        invalid = (datetime(2026, 8, 7, 12, 0), "2026-08-07T12:00:00Z")
+        for as_of in invalid:
+            with self.subTest(as_of=as_of), self.assertRaises(LabelError):
+                self.labeler.label(actions=(action(),), fills=(fill(),), books=(), as_of=as_of)  # type: ignore[arg-type]
 
 
 class SettlementLabelerTests(unittest.TestCase):
