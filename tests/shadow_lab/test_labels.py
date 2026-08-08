@@ -29,7 +29,7 @@ from inci_shadow_lab.labels import (
 UTC = timezone.utc
 DECIDED_AT = datetime(2026, 8, 7, 12, 0, tzinfo=UTC)
 FILL_AT = DECIDED_AT + timedelta(seconds=5)
-ALL_HORIZONS_DUE_AT = FILL_AT + timedelta(seconds=310)
+ALL_HORIZONS_DUE_AT = DECIDED_AT + timedelta(seconds=310)
 BUY_DIGEST = "a" * 64
 SELL_DIGEST = "b" * 64
 SETTLEMENT_DIGEST = "c" * 64
@@ -51,21 +51,23 @@ def fill(
     quantity: Decimal = Decimal("3"),
     vwap: Decimal | None = Decimal("0.40"),
     fee: Decimal = Decimal("0.0600"),
+    seconds_after_decision: int = 5,
 ) -> Fill:
     if quantity == 0:
         vwap = None
         fee = Decimal("0")
+    filled_at = DECIDED_AT + timedelta(seconds=seconds_after_decision)
     return Fill(
         record_id="fill-a",
         action_id=action().record_id,
         market_ticker="PLAYER-A",
         source_book_id="buy-book",
         source_book_raw_digest=BUY_DIGEST,
-        causal_target_at=FILL_AT,
-        simulated_latency_ms=5_000,
+        causal_target_at=filled_at,
+        simulated_latency_ms=seconds_after_decision * 1_000,
         staleness_window_ms=10_000,
         outcome=outcome,
-        filled_at=FILL_AT,
+        filled_at=filled_at,
         quantity=quantity,
         vwap=vwap,
         fee=fee,
@@ -74,7 +76,7 @@ def fill(
 
 
 def book(
-    seconds_after_fill: int,
+    seconds_after_decision: int,
     *,
     record_id: str,
     ticker: str = "PLAYER-A",
@@ -83,7 +85,7 @@ def book(
     return MarketBook(
         record_id=record_id,
         market_ticker=ticker,
-        captured_at=FILL_AT + timedelta(seconds=seconds_after_fill),
+        captured_at=DECIDED_AT + timedelta(seconds=seconds_after_decision),
         bids=tuple(BookLevel(Decimal(price), Decimal(quantity)) for price, quantity in bids),
         asks=(),
         raw_digest=SELL_DIGEST,
@@ -115,8 +117,66 @@ class HorizonLabelerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.labeler = HorizonLabeler(max_lateness=timedelta(seconds=10))
 
-    def test_emits_each_configured_horizon_from_actual_fill_time(self) -> None:
-        """Using decision time or skipping horizons would make counterfactual P&L non-causal."""
+    def test_positive_latency_is_included_inside_decision_clock_horizons(self) -> None:
+        """Starting the horizon at the fill would grant delayed execution extra holding time."""
+        labels = self.labeler.label(
+            actions=(action(),),
+            fills=(fill(seconds_after_decision=5),),
+            books=(
+                book(29, record_id="before-30", bids=(("0.99", "3"),)),
+                book(30, record_id="at-30"),
+                book(60, record_id="at-60"),
+                book(300, record_id="at-300"),
+            ),
+            as_of=DECIDED_AT + timedelta(seconds=310),
+        )
+
+        self.assertEqual([label.source_book_id for label in labels], ["at-30", "at-60", "at-300"])
+        self.assertEqual(
+            [label.target_at for label in labels],
+            [
+                DECIDED_AT + timedelta(seconds=30),
+                DECIDED_AT + timedelta(seconds=60),
+                DECIDED_AT + timedelta(seconds=300),
+            ],
+        )
+
+    def test_fill_after_target_is_no_fill_for_that_horizon(self) -> None:
+        """A future execution cannot be backdated into an earlier decision outcome."""
+        labels = self.labeler.label(
+            actions=(action(),),
+            fills=(fill(seconds_after_decision=31),),
+            books=(
+                book(60, record_id="at-60"),
+                book(300, record_id="at-300"),
+            ),
+            as_of=DECIDED_AT + timedelta(seconds=310),
+        )
+
+        first = labels[0]
+        self.assertEqual((first.horizon_seconds, first.target_at), (30, DECIDED_AT + timedelta(seconds=30)))
+        self.assertEqual((first.status.value, first.net_pnl), ("no_fill", None))
+        self.assertEqual((first.buy_quantity, first.buy_vwap, first.buy_fee), (Decimal("0"), None, Decimal("0")))
+        self.assertEqual(
+            [(label.horizon_seconds, label.source_book_id) for label in labels[1:]],
+            [(60, "at-60"), (300, "at-300")],
+        )
+
+    def test_buy_and_wait_finalize_on_the_same_exact_decision_deadline(self) -> None:
+        """Using fill time for BUY would make identical choices mature at different times."""
+        labels = self.labeler.label(
+            actions=(action(), action(ActionKind.WAIT)),
+            fills=(fill(seconds_after_decision=5),),
+            books=(book(30, record_id="at-30"),),
+            as_of=DECIDED_AT + timedelta(seconds=40),
+        )
+
+        self.assertEqual(len(labels), 2)
+        self.assertEqual([label.horizon_seconds for label in labels], [30, 30])
+        self.assertEqual([label.target_at for label in labels], [DECIDED_AT + timedelta(seconds=30)] * 2)
+
+    def test_emits_each_configured_horizon_from_decision_time(self) -> None:
+        """Using fill time or skipping horizons would grant execution latency extra holding time."""
         labels = self.labeler.label(actions=(action(),), fills=(fill(),), books=(
             book(29, record_id="before-30", bids=(("0.99", "3"),)),
             book(30, record_id="at-30"),
@@ -126,7 +186,7 @@ class HorizonLabelerTests(unittest.TestCase):
 
         self.assertEqual([label.horizon_seconds for label in labels], [30, 60, 300])
         self.assertEqual([label.source_book_id for label in labels], ["at-30", "at-60", "at-300"])
-        self.assertEqual(labels[0].target_at, FILL_AT + timedelta(seconds=30))
+        self.assertEqual(labels[0].target_at, DECIDED_AT + timedelta(seconds=30))
         self.assertEqual(labels[0].net_pnl, Decimal("0.2800"))
 
     def test_hits_bid_depth_and_keeps_partial_exit_explicit(self) -> None:
@@ -171,7 +231,7 @@ class HorizonLabelerTests(unittest.TestCase):
             actions=(action(),), fills=(fill(),), books=(),
             markets=(market(
                 lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None,
-                captured_at=FILL_AT + timedelta(seconds=30),
+                captured_at=DECIDED_AT + timedelta(seconds=30),
             ),),
             as_of=ALL_HORIZONS_DUE_AT,
         )
@@ -183,7 +243,7 @@ class HorizonLabelerTests(unittest.TestCase):
         self.assertEqual(
             (closed[0].closure_market_id, closed[0].closure_market_raw_digest,
              closed[0].closure_market_lifecycle, closed[0].closure_market_captured_at),
-            ("settlement-market", SETTLEMENT_DIGEST, "closed", FILL_AT + timedelta(seconds=30)),
+            ("settlement-market", SETTLEMENT_DIGEST, "closed", DECIDED_AT + timedelta(seconds=30)),
         )
 
     def test_closure_evidence_must_be_known_by_the_horizon_and_may_have_lifecycle_revisions(self) -> None:
@@ -198,11 +258,11 @@ class HorizonLabelerTests(unittest.TestCase):
             markets=(
                 market(
                     record_id="market-active", lifecycle="active", state=SettlementState.UNRESOLVED,
-                    payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=20),
+                    payout=None, settled_at=None, captured_at=DECIDED_AT + timedelta(seconds=20),
                 ),
                 market(
                     record_id="market-closed", lifecycle="closed", state=SettlementState.UNRESOLVED,
-                    payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=30),
+                    payout=None, settled_at=None, captured_at=DECIDED_AT + timedelta(seconds=30),
                 ),
             ),
             as_of=ALL_HORIZONS_DUE_AT,
@@ -217,18 +277,18 @@ class HorizonLabelerTests(unittest.TestCase):
             actions=(action(),), fills=(fill(),), books=(),
             markets=(market(
                 lifecycle="finalized", state=SettlementState.FINALIZED, payout=Decimal("1"),
-                settled_at=FILL_AT + timedelta(seconds=30), captured_at=FILL_AT + timedelta(seconds=35),
+                settled_at=DECIDED_AT + timedelta(seconds=30), captured_at=DECIDED_AT + timedelta(seconds=35),
             ),),
             as_of=ALL_HORIZONS_DUE_AT,
         )
         invalid_streams = (
             (
-                market(record_id="market-later", lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=30)),
-                market(record_id="market-earlier", lifecycle="active", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=20)),
+                market(record_id="market-later", lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=DECIDED_AT + timedelta(seconds=30)),
+                market(record_id="market-earlier", lifecycle="active", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=DECIDED_AT + timedelta(seconds=20)),
             ),
             (
-                market(record_id="market-duplicate", lifecycle="active", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=20)),
-                market(record_id="market-duplicate", lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=FILL_AT + timedelta(seconds=30)),
+                market(record_id="market-duplicate", lifecycle="active", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=DECIDED_AT + timedelta(seconds=20)),
+                market(record_id="market-duplicate", lifecycle="closed", state=SettlementState.UNRESOLVED, payout=None, settled_at=None, captured_at=DECIDED_AT + timedelta(seconds=30)),
             ),
         )
 
@@ -339,7 +399,7 @@ class HorizonLabelerTests(unittest.TestCase):
                 book(60, record_id="at-60"),
                 book(300, record_id="at-300"),
             ),
-            as_of=FILL_AT + timedelta(seconds=70),
+            as_of=DECIDED_AT + timedelta(seconds=70),
         )
 
         self.assertEqual([label.horizon_seconds for label in labels], [30, 60])

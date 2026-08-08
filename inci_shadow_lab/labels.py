@@ -145,7 +145,7 @@ class _Evidence:
 
 
 class HorizonLabeler:
-    """Label every action at fixed post-fill horizons using only causal books."""
+    """Label every action at fixed post-decision horizons using only causal books."""
 
     __slots__ = ("_max_lateness",)
 
@@ -179,7 +179,7 @@ class HorizonLabeler:
             labels.extend(
                 self._for_fill(item, fill, horizon, accepted_books, accepted_markets)
                 for horizon in _HORIZONS
-                if fill.filled_at + timedelta(seconds=horizon) + self._max_lateness <= cutoff
+                if item.decided_at + timedelta(seconds=horizon) + self._max_lateness <= cutoff
             )
         return tuple(labels)
 
@@ -208,9 +208,17 @@ class HorizonLabeler:
         books: tuple[MarketBook, ...],
         markets: tuple[KalshiMarket, ...],
     ) -> HorizonLabel:
-        target_at = fill.filled_at + timedelta(seconds=horizon)
+        target_at = action.decided_at + timedelta(seconds=horizon)
         if fill.quantity == _ZERO:
             return self._unpriced(action, fill, horizon, target_at, LabelStatus.NO_FILL, _fill_reason(fill.outcome))
+        if fill.filled_at > target_at:
+            return self._record(
+                action=action, fill=fill, horizon=horizon, target_at=target_at,
+                status=LabelStatus.NO_FILL, reason=LabelReason.BOOK_OUTSIDE_WINDOW,
+                source_book=None, quantity=_ZERO, residual_quantity=_ZERO, sell_vwap=None,
+                sell_fee=None, depth_walk=(), realized_pnl=None, net_pnl=None,
+                include_fill=False,
+            )
         selected, reason = self._first_book(fill.market_ticker, books, target_at)
         if selected is None:
             closed_market = self._closed(fill.market_ticker, markets, target_at)
@@ -284,7 +292,11 @@ class HorizonLabeler:
         reason: LabelReason, source_book: MarketBook | None, quantity: Decimal, residual_quantity: Decimal,
         sell_vwap: Decimal | None, sell_fee: Decimal | None, depth_walk: tuple[BookLevel, ...],
         realized_pnl: Decimal | None, net_pnl: Decimal | None, closure_market: KalshiMarket | None = None,
+        include_fill: bool = True,
     ) -> HorizonLabel:
+        buy_quantity = fill.quantity if include_fill else _ZERO
+        buy_vwap = fill.vwap if include_fill else None
+        buy_fee = fill.fee if include_fill else _ZERO
         payload = {
             "action_id": action.record_id, "fill_id": fill.record_id, "horizon_seconds": horizon,
             "status": status, "reason": reason, "target_at": target_at,
@@ -295,7 +307,7 @@ class HorizonLabeler:
             "closure_market_raw_digest": None if closure_market is None else closure_market.raw_digest,
             "closure_market_lifecycle": None if closure_market is None else closure_market.lifecycle,
             "closure_market_captured_at": None if closure_market is None else closure_market.captured_at,
-            "buy_quantity": fill.quantity, "buy_vwap": fill.vwap, "buy_fee": fill.fee,
+            "buy_quantity": buy_quantity, "buy_vwap": buy_vwap, "buy_fee": buy_fee,
             "quantity": quantity, "residual_quantity": residual_quantity, "sell_vwap": sell_vwap,
             "sell_fee": sell_fee, "sell_depth_walk": depth_walk, "realized_pnl": realized_pnl, "net_pnl": net_pnl,
         }
@@ -309,7 +321,7 @@ class HorizonLabeler:
             closure_market_raw_digest=None if closure_market is None else closure_market.raw_digest,
             closure_market_lifecycle=None if closure_market is None else closure_market.lifecycle,
             closure_market_captured_at=None if closure_market is None else closure_market.captured_at,
-            buy_quantity=fill.quantity, buy_vwap=fill.vwap, buy_fee=fill.fee, quantity=quantity,
+            buy_quantity=buy_quantity, buy_vwap=buy_vwap, buy_fee=buy_fee, quantity=quantity,
             residual_quantity=residual_quantity, sell_vwap=sell_vwap, sell_fee=sell_fee,
             sell_depth_walk=depth_walk, realized_pnl=realized_pnl, net_pnl=net_pnl, labeled_at=target_at,
         )
