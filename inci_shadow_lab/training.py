@@ -15,12 +15,14 @@ import tempfile
 
 from .adaptive import (
     ADAPTIVE_FEATURE_ORDER,
+    ARTIFACT_DEPENDENT_FEATURES,
+    POINT_ARTIFACT_DEPENDENT_FEATURES,
     POINT_FEATURE_ORDER,
     AdaptiveArtifact,
     AdaptiveTrainingRow,
 )
 from .canonical import canonical_json_bytes, digest
-from .contracts import FillOutcome, LabelStatus, PlayerSide, Terminal, TerminalStatus
+from .contracts import ActionKind, FillOutcome, LabelStatus, PlayerSide, Terminal, TerminalStatus
 from .math_model import linear_score, sigmoid
 
 
@@ -40,16 +42,26 @@ TRADE_FEATURE_ORDER = (
     "simulated_quantity",
     "latency_seconds",
     "fee",
+    "conservation_context_x_point_outcome_for_action",
 )
-TRADE_ARTIFACT_VERSION = "trade-value-artifact-v1"
-MODEL_ARTIFACT_VERSION = "shadow-model-artifacts-v1"
+TRADE_ARTIFACT_VERSION = "trade-value-artifact-v2"
+MODEL_ARTIFACT_VERSION = "shadow-model-artifacts-v2"
 NO_EDGE_CLAIM = "NO_EDGE_CLAIM"
 HORIZONS = (30, 60, 300)
+ADAPTIVE_HEADS = ("adaptive_match", "adaptive_point")
+TRADE_HEADS = tuple(
+    f"trade_{horizon}_{head}"
+    for horizon in HORIZONS
+    for head in ("profit", "pnl", "no_fill", "censor")
+)
+ALL_HEADS = tuple(sorted(ADAPTIVE_HEADS + TRADE_HEADS))
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
 _EPSILON = Decimal("1e-24")
 _PRECISION = 50
+_ARTIFACT_PRECISION = 36
+_TRADE_ARTIFACT_DEPENDENT_FEATURES = ("fair_value_edge",)
 
 
 def _utc(value: object, name: str) -> datetime:
@@ -76,6 +88,15 @@ def _digest(value: object, name: str) -> str:
     return value
 
 
+def _artifact_decimal(value: Decimal) -> Decimal:
+    if abs(value) < Decimal("1e-30"):
+        return _ZERO
+    with localcontext() as context:
+        context.prec = _ARTIFACT_PRECISION
+        context.rounding = ROUND_HALF_EVEN
+        return +value
+
+
 def _pins(value: object) -> tuple[tuple[str, str], ...]:
     if type(value) is not tuple or not value:
         raise TrainingError("artifact_digests_invalid")
@@ -89,64 +110,88 @@ def _pins(value: object) -> tuple[tuple[str, str], ...]:
         if name in names:
             raise TrainingError("artifact_digests_duplicate")
         names.add(name)
-    if tuple(sorted(value)) != value or not {"adaptive", "prematch", "trade_value"}.issubset(names):
+    if tuple(sorted(value)) != value or names != {"adaptive", "prematch", "trade_value"}:
         raise TrainingError("artifact_digests_invalid")
     return value
 
 
+def _validate_trade_features(features: object) -> tuple[Decimal, ...]:
+    if type(features) is not tuple or len(features) != len(TRADE_FEATURE_ORDER):
+        raise TrainingError("trade_features_invalid")
+    for index, value in enumerate(features):
+        _decimal(value, f"trade_feature_{index}")
+    by_name = dict(zip(TRADE_FEATURE_ORDER, features, strict=True))
+    if (
+        abs(by_name["fair_value_edge"]) > _ONE
+        or by_name["spread"] < _ZERO
+        or by_name["spread"] > _ONE
+        or by_name["ask_price"] <= _ZERO
+        or by_name["ask_price"] > _ONE
+        or by_name["visible_depth"] < _ZERO
+        or abs(by_name["imbalance"]) > _ONE
+        or abs(by_name["recent_book_move"]) > _ONE
+        or by_name["transition_age_seconds"] < _ZERO
+        or by_name["capture_staleness_seconds"] < _ZERO
+        or by_name["simulated_quantity"] < _ZERO
+        or by_name["latency_seconds"] < _ZERO
+        or by_name["fee"] < _ZERO
+        or by_name["conservation_context_x_point_outcome_for_action"] not in {-_ONE, _ZERO, _ONE}
+    ):
+        raise TrainingError("trade_feature_domain_invalid")
+    return features
+
+
 @dataclass(frozen=True, slots=True)
-class TradeValueRow:
-    row_id: str
-    match_id: str
+class TradePredictorInput:
+    predictor_id: str
+    opportunity_id: str
     action_id: str
-    observed_at: datetime
+    match_id: str
+    decision_at: datetime
     tour: str
     surface: str
-    horizon_seconds: int
     artifact_digests: tuple[tuple[str, str], ...]
+    action_kind: ActionKind
     features: tuple[Decimal, ...]
+
+    def __post_init__(self) -> None:
+        _text(self.predictor_id, "predictor_id")
+        _text(self.opportunity_id, "opportunity_id")
+        _text(self.action_id, "action_id")
+        _text(self.match_id, "match_id")
+        object.__setattr__(self, "decision_at", _utc(self.decision_at, "decision_at"))
+        if self.tour not in {"ATP", "WTA"} or self.surface not in {"CLAY", "GRASS", "HARD"}:
+            raise TrainingError("trade_scope_invalid")
+        _pins(self.artifact_digests)
+        if not isinstance(self.action_kind, ActionKind):
+            raise TrainingError("trade_action_kind_invalid")
+        _validate_trade_features(self.features)
+
+    @property
+    def conservation_feature(self) -> Decimal:
+        return self.features[TRADE_FEATURE_ORDER.index("conservation_context_x_point_outcome_for_action")]
+
+
+@dataclass(frozen=True, slots=True)
+class TradeHorizonTarget:
+    row_id: str
+    predictor_id: str
+    horizon_seconds: int
+    target_at: datetime
     fill_outcome: FillOutcome
     label_status: LabelStatus
     net_pnl: Decimal | None
-    conservation_feature: Decimal
 
     def __post_init__(self) -> None:
         _text(self.row_id, "row_id")
-        _text(self.match_id, "match_id")
-        _text(self.action_id, "action_id")
-        object.__setattr__(self, "observed_at", _utc(self.observed_at, "observed_at"))
-        if self.tour not in {"ATP", "WTA"} or self.surface not in {"CLAY", "GRASS", "HARD"}:
-            raise TrainingError("trade_scope_invalid")
+        _text(self.predictor_id, "predictor_id")
         if type(self.horizon_seconds) is not int or self.horizon_seconds not in HORIZONS:
             raise TrainingError("horizon_invalid")
-        _pins(self.artifact_digests)
-        if type(self.features) is not tuple or len(self.features) != len(TRADE_FEATURE_ORDER):
-            raise TrainingError("trade_features_invalid")
-        for index, value in enumerate(self.features):
-            _decimal(value, f"trade_feature_{index}")
-        by_name = dict(zip(TRADE_FEATURE_ORDER, self.features, strict=True))
-        if (
-            abs(by_name["fair_value_edge"]) > _ONE
-            or by_name["spread"] < _ZERO
-            or by_name["spread"] > _ONE
-            or by_name["ask_price"] <= _ZERO
-            or by_name["ask_price"] > _ONE
-            or by_name["visible_depth"] < _ZERO
-            or abs(by_name["imbalance"]) > _ONE
-            or abs(by_name["recent_book_move"]) > _ONE
-            or by_name["transition_age_seconds"] < _ZERO
-            or by_name["capture_staleness_seconds"] < _ZERO
-            or by_name["simulated_quantity"] < _ZERO
-            or by_name["latency_seconds"] < _ZERO
-            or by_name["fee"] < _ZERO
-        ):
-            raise TrainingError("trade_feature_domain_invalid")
+        object.__setattr__(self, "target_at", _utc(self.target_at, "target_at"))
         if not isinstance(self.fill_outcome, FillOutcome) or not isinstance(self.label_status, LabelStatus):
             raise TrainingError("trade_outcome_invalid")
         if self.label_status not in {LabelStatus.AVAILABLE, LabelStatus.PARTIAL, LabelStatus.CENSORED, LabelStatus.NO_FILL}:
             raise TrainingError("horizon_label_status_invalid")
-        if _decimal(self.conservation_feature, "conservation_feature") not in {_ONE, _ZERO, -_ONE}:
-            raise TrainingError("conservation_feature_invalid")
         no_fill = self.fill_outcome in {
             FillOutcome.NO_LATER_BOOK,
             FillOutcome.BOOK_OUTSIDE_WINDOW,
@@ -163,6 +208,84 @@ class TradeValueRow:
 
 
 @dataclass(frozen=True, slots=True)
+class TradeTrainingRow:
+    predictor: TradePredictorInput
+    target: TradeHorizonTarget
+
+    def __post_init__(self) -> None:
+        if type(self.predictor) is not TradePredictorInput or type(self.target) is not TradeHorizonTarget:
+            raise TrainingError("trade_training_row_invalid")
+        self.predictor.__post_init__()
+        self.target.__post_init__()
+        if self.predictor.action_kind is ActionKind.WAIT:
+            raise TrainingError("wait_has_no_buy_target")
+        if self.target.predictor_id != self.predictor.predictor_id:
+            raise TrainingError("trade_target_predictor_mismatch")
+        if self.target.target_at != self.predictor.decision_at + timedelta(seconds=self.target.horizon_seconds):
+            raise TrainingError("trade_target_clock_invalid")
+
+    @property
+    def row_id(self) -> str:
+        return self.target.row_id
+
+    @property
+    def match_id(self) -> str:
+        return self.predictor.match_id
+
+    @property
+    def action_id(self) -> str:
+        return self.predictor.action_id
+
+    @property
+    def decision_at(self) -> datetime:
+        return self.predictor.decision_at
+
+    @property
+    def target_at(self) -> datetime:
+        return self.target.target_at
+
+    @property
+    def tour(self) -> str:
+        return self.predictor.tour
+
+    @property
+    def surface(self) -> str:
+        return self.predictor.surface
+
+    @property
+    def horizon_seconds(self) -> int:
+        return self.target.horizon_seconds
+
+    @property
+    def artifact_digests(self) -> tuple[tuple[str, str], ...]:
+        return self.predictor.artifact_digests
+
+    @property
+    def action_kind(self) -> ActionKind:
+        return self.predictor.action_kind
+
+    @property
+    def features(self) -> tuple[Decimal, ...]:
+        return self.predictor.features
+
+    @property
+    def fill_outcome(self) -> FillOutcome:
+        return self.target.fill_outcome
+
+    @property
+    def label_status(self) -> LabelStatus:
+        return self.target.label_status
+
+    @property
+    def net_pnl(self) -> Decimal | None:
+        return self.target.net_pnl
+
+    @property
+    def conservation_feature(self) -> Decimal:
+        return self.predictor.conservation_feature
+
+
+@dataclass(frozen=True, slots=True)
 class CompletedMatchInput:
     match_id: str
     started_at: datetime
@@ -171,7 +294,7 @@ class CompletedMatchInput:
     artifact_digests: tuple[tuple[str, str], ...]
     terminal: Terminal
     adaptive_rows: tuple[AdaptiveTrainingRow, ...]
-    trade_rows: tuple[TradeValueRow, ...]
+    trade_rows: tuple[TradeTrainingRow, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +362,48 @@ class FeatureNormalization:
 
 
 @dataclass(frozen=True, slots=True)
+class HeadSelection:
+    head_name: str
+    objective: str
+    chosen_l2: Decimal
+    validation_scores: tuple[tuple[Decimal, Decimal], ...]
+
+    def __post_init__(self) -> None:
+        if self.head_name not in ALL_HEADS:
+            raise TrainingError("selection_head_invalid")
+        expected_objective = "equal_match_squared_error" if self.head_name.endswith("_pnl") else "equal_match_binary_log_loss"
+        if self.objective != expected_objective:
+            raise TrainingError("selection_objective_invalid")
+        if type(self.validation_scores) is not tuple or not self.validation_scores:
+            raise TrainingError("validation_scores_invalid")
+        for item in self.validation_scores:
+            if type(item) is not tuple or len(item) != 2:
+                raise TrainingError("validation_scores_invalid")
+            candidate, score = item
+            if _decimal(candidate, "validation_candidate") < 0 or _decimal(score, "validation_score") < 0:
+                raise TrainingError("validation_score_invalid")
+        candidates = tuple(candidate for candidate, _ in self.validation_scores)
+        if len(set(candidates)) != len(candidates) or tuple(sorted(candidates)) != candidates:
+            raise TrainingError("validation_scores_invalid")
+        if _decimal(self.chosen_l2, "selection_chosen_l2") != min(self.validation_scores, key=lambda item: (item[1], item[0]))[0]:
+            raise TrainingError("selection_choice_invalid")
+
+
+def _validate_selections(
+    value: object,
+    *,
+    expected_heads: tuple[str, ...],
+) -> tuple[HeadSelection, ...]:
+    if type(value) is not tuple or tuple(item.head_name for item in value if type(item) is HeadSelection) != expected_heads:
+        raise TrainingError("head_selections_invalid")
+    for item in value:
+        if type(item) is not HeadSelection:
+            raise TrainingError("head_selections_invalid")
+        item.__post_init__()
+    return value
+
+
+@dataclass(frozen=True, slots=True)
 class LinearHead:
     coefficients: tuple[Decimal, ...]
     intercept: Decimal
@@ -295,7 +460,7 @@ class TradeValueArtifact:
     feature_order: tuple[str, ...]
     normalization: FeatureNormalization
     horizon_models: tuple[TradeHorizonModel, ...]
-    chosen_l2: Decimal
+    selections: tuple[HeadSelection, ...]
     sample_count: int
     match_count: int
     artifact_digest: str
@@ -313,14 +478,24 @@ class TradeValueArtifact:
         if self.feature_order != TRADE_FEATURE_ORDER or type(self.normalization) is not FeatureNormalization:
             raise TrainingError("trade_artifact_schema_invalid")
         self.normalization.__post_init__()
+        dependent_indices = tuple(TRADE_FEATURE_ORDER.index(name) for name in _TRADE_ARTIFACT_DEPENDENT_FEATURES)
+        if any(
+            self.normalization.means[index] != _ZERO or self.normalization.scales[index] != _ONE
+            for index in dependent_indices
+        ):
+            raise TrainingError("artifact_dependent_trade_normalization_nonidentity")
         if type(self.horizon_models) is not tuple or tuple(model.horizon_seconds for model in self.horizon_models) != HORIZONS:
             raise TrainingError("trade_artifact_horizons_invalid")
         for model in self.horizon_models:
             if type(model) is not TradeHorizonModel:
                 raise TrainingError("trade_artifact_horizons_invalid")
             model.__post_init__()
-        if _decimal(self.chosen_l2, "trade_artifact_l2") < 0:
-            raise TrainingError("trade_artifact_l2_invalid")
+            if any(
+                head.coefficients[index] != _ZERO
+                for head in (model.profit_head, model.pnl_head, model.no_fill_head, model.censor_head)
+                for index in dependent_indices
+            ):
+                raise TrainingError("artifact_dependent_trade_coefficient_nonzero")
         for name in ("sample_count", "match_count"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
@@ -336,6 +511,7 @@ class TradeValueArtifact:
         ):
             raise TrainingError("trade_artifact_horizon_counts_invalid")
         if self.training_kind == "trained":
+            _validate_selections(self.selections, expected_heads=tuple(sorted(TRADE_HEADS)))
             if self.sample_count < 1 or self.match_count < 1 or any(
                 model.classification_sample_count < 1
                 or model.classification_match_count < 1
@@ -344,7 +520,7 @@ class TradeValueArtifact:
                 for model in self.horizon_models
             ):
                 raise TrainingError("trained_trade_counts_invalid")
-        elif not _is_neutral_bootstrap_trade(self):
+        elif self.selections or not _is_neutral_bootstrap_trade(self):
             raise TrainingError("bootstrap_trade_artifact_not_neutral")
         values = _trade_artifact_values(self)
         if _DIGEST.fullmatch(self.artifact_digest or "") is None or digest("trade_value_artifact", values) != self.artifact_digest:
@@ -358,7 +534,7 @@ class TradeValueArtifact:
         source_digest: str,
         normalization: FeatureNormalization,
         horizon_models: tuple[TradeHorizonModel, ...],
-        chosen_l2: Decimal,
+        selections: tuple[HeadSelection, ...],
         sample_count: int,
         match_count: int,
         training_kind: str = "trained",
@@ -373,7 +549,7 @@ class TradeValueArtifact:
             "feature_order": TRADE_FEATURE_ORDER,
             "normalization": normalization,
             "horizon_models": horizon_models,
-            "chosen_l2": chosen_l2,
+            "selections": selections,
             "sample_count": sample_count,
             "match_count": match_count,
         }
@@ -396,7 +572,7 @@ class ModelArtifacts:
     edge_claim: bool
     partition_digest: str
     input_digest: str
-    chosen_l2: Decimal
+    selections: tuple[HeadSelection, ...]
     adaptive: AdaptiveArtifact
     trade_value: TradeValueArtifact
     adaptive_sample_count: int
@@ -413,8 +589,6 @@ class ModelArtifacts:
             raise TrainingError("model_artifact_metadata_invalid")
         _digest(self.partition_digest, "partition_digest")
         _digest(self.input_digest, "input_digest")
-        if _decimal(self.chosen_l2, "chosen_l2") < 0:
-            raise TrainingError("chosen_l2_invalid")
         if type(self.adaptive) is not AdaptiveArtifact or type(self.trade_value) is not TradeValueArtifact:
             raise TrainingError("nested_artifact_invalid")
         try:
@@ -422,7 +596,7 @@ class ModelArtifacts:
         except ValueError as error:
             raise TrainingError("adaptive_artifact_invalid") from error
         self.trade_value.__post_init__()
-        if self.trade_value.chosen_l2 != self.chosen_l2 or self.trade_value.source_digest != self.input_digest:
+        if self.trade_value.source_digest != self.input_digest:
             raise TrainingError("nested_artifact_identity_invalid")
         if self.adaptive.cutoff != self.trade_value.cutoff:
             raise TrainingError("nested_artifact_cutoff_mismatch")
@@ -431,6 +605,9 @@ class ModelArtifacts:
         if self.adaptive_match_count > self.adaptive_sample_count:
             raise TrainingError("adaptive_counts_invalid")
         if self.training_kind == "trained":
+            _validate_selections(self.selections, expected_heads=ALL_HEADS)
+            if self.trade_value.selections != tuple(item for item in self.selections if item.head_name in TRADE_HEADS):
+                raise TrainingError("nested_artifact_selection_mismatch")
             if (
                 self.adaptive.training_kind != "trained"
                 or self.trade_value.training_kind != "trained"
@@ -446,7 +623,7 @@ class ModelArtifacts:
             or self.adaptive.source_digests
             or any(value != _ZERO for value in self.adaptive.coefficients)
             or any(value != _ZERO for value in self.adaptive.point_coefficients)
-            or self.chosen_l2 != _ZERO
+            or self.selections
             or self.adaptive_sample_count != 0
             or self.adaptive_match_count != 0
         ):
@@ -461,7 +638,7 @@ class ModelArtifacts:
         *,
         partition_digest: str,
         input_digest: str,
-        chosen_l2: Decimal,
+        selections: tuple[HeadSelection, ...],
         adaptive: AdaptiveArtifact,
         trade_value: TradeValueArtifact,
         adaptive_sample_count: int,
@@ -475,7 +652,7 @@ class ModelArtifacts:
             "edge_claim": False,
             "partition_digest": partition_digest,
             "input_digest": input_digest,
-            "chosen_l2": chosen_l2,
+            "selections": selections,
             "adaptive": adaptive,
             "trade_value": trade_value,
             "adaptive_sample_count": adaptive_sample_count,
@@ -495,7 +672,7 @@ def _trade_artifact_values(artifact: TradeValueArtifact) -> dict[str, object]:
         "feature_order": artifact.feature_order,
         "normalization": artifact.normalization,
         "horizon_models": artifact.horizon_models,
-        "chosen_l2": artifact.chosen_l2,
+        "selections": artifact.selections,
         "sample_count": artifact.sample_count,
         "match_count": artifact.match_count,
     }
@@ -512,7 +689,7 @@ def _is_zero_head(head: LinearHead) -> bool:
 def _is_neutral_bootstrap_trade(artifact: TradeValueArtifact) -> bool:
     return (
         artifact.source_digest == _bootstrap_trade_source_digest(artifact.cutoff)
-        and artifact.chosen_l2 == _ZERO
+        and not artifact.selections
         and artifact.sample_count == 0
         and artifact.match_count == 0
         and all(value == _ZERO for value in artifact.normalization.means)
@@ -557,7 +734,7 @@ def bootstrap_trade_value_artifact(*, cutoff: datetime) -> TradeValueArtifact:
             scales=tuple(_ONE for _ in TRADE_FEATURE_ORDER),
         ),
         horizon_models=horizon_models,
-        chosen_l2=_ZERO,
+        selections=(),
         sample_count=0,
         match_count=0,
         training_kind="bootstrap",
@@ -572,7 +749,7 @@ def _model_artifact_values(artifacts: ModelArtifacts) -> dict[str, object]:
         "edge_claim": artifacts.edge_claim,
         "partition_digest": artifacts.partition_digest,
         "input_digest": artifacts.input_digest,
-        "chosen_l2": artifacts.chosen_l2,
+        "selections": artifacts.selections,
         "adaptive": artifacts.adaptive,
         "trade_value": artifacts.trade_value,
         "adaptive_sample_count": artifacts.adaptive_sample_count,
@@ -584,8 +761,7 @@ def _model_artifact_values(artifacts: ModelArtifacts) -> dict[str, object]:
 class TrainingResult:
     partitions: MatchPartitions
     artifacts: ModelArtifacts
-    chosen_l2: Decimal
-    validation_scores: tuple[tuple[Decimal, Decimal], ...]
+    selections: tuple[HeadSelection, ...]
 
     def __post_init__(self) -> None:
         if type(self.partitions) is not MatchPartitions or type(self.artifacts) is not ModelArtifacts:
@@ -594,22 +770,10 @@ class TrainingResult:
         self.artifacts.__post_init__()
         if (
             self.artifacts.partition_digest != self.partitions.partition_digest
-            or self.chosen_l2 != self.artifacts.chosen_l2
-            or type(self.validation_scores) is not tuple
-            or not self.validation_scores
+            or self.selections != self.artifacts.selections
         ):
             raise TrainingError("training_result_selection_invalid")
-        if any(type(item) is not tuple or len(item) != 2 for item in self.validation_scores):
-            raise TrainingError("validation_scores_invalid")
-        for candidate, score in self.validation_scores:
-            if _decimal(candidate, "validation_candidate") < 0 or _decimal(score, "validation_score") < 0:
-                raise TrainingError("validation_score_invalid")
-        candidates = tuple(candidate for candidate, _ in self.validation_scores)
-        if len(set(candidates)) != len(candidates) or tuple(sorted(candidates)) != candidates:
-            raise TrainingError("validation_scores_invalid")
-        selected = min(self.validation_scores, key=lambda item: (item[1], item[0]))[0]
-        if selected != self.chosen_l2:
-            raise TrainingError("training_result_selection_invalid")
+        _validate_selections(self.selections, expected_heads=ALL_HEADS)
 
 
 def _validate_dataset(dataset: TrainingDataset) -> tuple[CompletedMatchInput, ...]:
@@ -645,8 +809,15 @@ def _validate_dataset(dataset: TrainingDataset) -> tuple[CompletedMatchInput, ..
             raise TrainingError("completed_terminal_required")
         if item.terminal.ended_at <= started_at:
             raise TrainingError("terminal_time_invalid")
-        if type(item.adaptive_rows) is not tuple or not item.adaptive_rows:
+        if type(item.adaptive_rows) is not tuple or type(item.trade_rows) is not tuple:
+            raise TrainingError("match_rows_invalid")
+        if not item.adaptive_rows and not item.trade_rows:
+            matches.append(item)
+            continue
+        if not item.adaptive_rows:
             raise TrainingError("adaptive_rows_missing")
+        if not item.trade_rows:
+            raise TrainingError("trade_rows_missing")
         try:
             adaptive_digest = dict(pins)["adaptive"]
         except KeyError as error:
@@ -654,7 +825,7 @@ def _validate_dataset(dataset: TrainingDataset) -> tuple[CompletedMatchInput, ..
         prematch_probabilities: set[Decimal] = set()
         expected_label = 1 if item.terminal.result is PlayerSide.A else 0
         point_winner_index = ADAPTIVE_FEATURE_ORDER.index("point_winner_a")
-        conservation_index = ADAPTIVE_FEATURE_ORDER.index("conservation_returning_leader_low_pressure")
+        conservation_index = ADAPTIVE_FEATURE_ORDER.index("conservation_context_x_point_outcome_a")
         surprise_index = ADAPTIVE_FEATURE_ORDER.index("surprise_a")
         for row in item.adaptive_rows:
             if type(row) is not AdaptiveTrainingRow or row.match_id != item.match_id or row.artifact_digest != adaptive_digest:
@@ -675,6 +846,8 @@ def _validate_dataset(dataset: TrainingDataset) -> tuple[CompletedMatchInput, ..
                 raise TrainingError("adaptive_point_winner_feature_mismatch")
             if row.features[conservation_index] not in {-_ONE, _ZERO, _ONE}:
                 raise TrainingError("adaptive_conservation_feature_invalid")
+            if row.features[conservation_index] not in {_ZERO, expected_point_feature}:
+                raise TrainingError("adaptive_conservation_outcome_mismatch")
             if _decimal(row.point_weight, "point_weight") <= 0:
                 raise TrainingError("point_weight_invalid")
             probability = _decimal(row.point_probability_a, "point_probability_a")
@@ -689,14 +862,12 @@ def _validate_dataset(dataset: TrainingDataset) -> tuple[CompletedMatchInput, ..
             prematch_probabilities.add(prematch_probability)
         if len(prematch_probabilities) != 1:
             raise TrainingError("prematch_probability_changed_within_match")
-        if type(item.trade_rows) is not tuple or not item.trade_rows:
-            raise TrainingError("trade_rows_missing")
         seen_action_horizon: set[tuple[str, int]] = set()
         action_horizons: dict[str, set[int]] = defaultdict(set)
         action_times: dict[str, dict[int, datetime]] = defaultdict(dict)
         action_signatures: dict[str, tuple[object, ...]] = {}
         for row in item.trade_rows:
-            if type(row) is not TradeValueRow or row.match_id != item.match_id or row.artifact_digests != pins:
+            if type(row) is not TradeTrainingRow or row.match_id != item.match_id or row.artifact_digests != pins:
                 raise TrainingError("trade_provenance_invalid")
             try:
                 row.__post_init__()
@@ -710,13 +881,16 @@ def _validate_dataset(dataset: TrainingDataset) -> tuple[CompletedMatchInput, ..
             if prior_match != item.match_id:
                 raise TrainingError("action_id_reused_across_matches")
             action_horizons[row.action_id].add(row.horizon_seconds)
-            action_times[row.action_id][row.horizon_seconds] = row.observed_at
+            action_times[row.action_id][row.horizon_seconds] = row.target_at
             signature = (
+                row.predictor.predictor_id,
+                row.predictor.opportunity_id,
+                row.action_kind,
+                row.decision_at,
                 row.tour,
                 row.surface,
                 row.artifact_digests,
                 row.features,
-                row.fill_outcome,
                 row.conservation_feature,
             )
             prior_signature = action_signatures.setdefault(row.action_id, signature)
@@ -767,17 +941,60 @@ def partition_matches(dataset: TrainingDataset, config: TrainingConfig) -> Match
     )
 
 
-def _normalization(rows: Sequence[TradeValueRow]) -> FeatureNormalization:
+def _equal_match_weights(
+    rows: Sequence[object],
+    *,
+    base_weights: Sequence[Decimal] | None = None,
+) -> tuple[Decimal, ...]:
+    if not rows:
+        raise TrainingError("model_samples_invalid")
+    raw = tuple(_ONE for _ in rows) if base_weights is None else tuple(base_weights)
+    if len(raw) != len(rows) or any(value <= _ZERO for value in raw):
+        raise TrainingError("model_weights_invalid")
+    totals: dict[str, Decimal] = defaultdict(lambda: _ZERO)
+    for row, weight in zip(rows, raw, strict=True):
+        match_id = getattr(row, "match_id", None)
+        if type(match_id) is not str or not match_id:
+            raise TrainingError("model_match_identity_invalid")
+        totals[match_id] += weight
+    return tuple(weight / totals[getattr(row, "match_id")] for row, weight in zip(rows, raw, strict=True))
+
+
+def _normalization(rows: Sequence[TradeTrainingRow]) -> FeatureNormalization:
     if not rows:
         raise TrainingError("normalization_rows_missing")
-    count = Decimal(len(rows))
-    means = tuple(sum((row.features[index] for row in rows), _ZERO) / count for index in range(len(TRADE_FEATURE_ORDER)))
+    grouped: dict[str, list[TradeTrainingRow]] = defaultdict(list)
+    for row in rows:
+        grouped[row.match_id].append(row)
+    match_ids = tuple(sorted(grouped))
+    means = tuple(
+        sum(
+            (
+                sum((row.features[index] for row in grouped[match_id]), _ZERO)
+                / Decimal(len(grouped[match_id]))
+                for match_id in match_ids
+            ),
+            _ZERO,
+        ) / Decimal(len(match_ids))
+        for index in range(len(TRADE_FEATURE_ORDER))
+    )
     scales: list[Decimal] = []
     for index, mean in enumerate(means):
-        variance = sum(((row.features[index] - mean) ** 2 for row in rows), _ZERO) / count
+        variance = sum(
+            (
+                sum(((row.features[index] - mean) ** 2 for row in grouped[match_id]), _ZERO)
+                / Decimal(len(grouped[match_id]))
+                for match_id in match_ids
+            ),
+            _ZERO,
+        ) / Decimal(len(match_ids))
         scale = variance.sqrt()
         scales.append(_ONE if scale == 0 else scale)
-    return FeatureNormalization(means, tuple(scales))
+    dependent_indices = {TRADE_FEATURE_ORDER.index(name) for name in _TRADE_ARTIFACT_DEPENDENT_FEATURES}
+    return FeatureNormalization(
+        tuple(_ZERO if index in dependent_indices else _artifact_decimal(value) for index, value in enumerate(means)),
+        tuple(_ONE if index in dependent_indices else _artifact_decimal(value) for index, value in enumerate(scales)),
+    )
 
 
 def _normalized(features: tuple[Decimal, ...], normalization: FeatureNormalization) -> tuple[Decimal, ...]:
@@ -821,7 +1038,10 @@ def _fit_linear_head(
         intercept -= learning_rate * intercept_gradient
         for index in range(width):
             coefficients[index] -= learning_rate * coefficient_gradients[index]
-    return LinearHead(tuple(+value for value in coefficients), +intercept)
+    return LinearHead(
+        tuple(_artifact_decimal(value) for value in coefficients),
+        _artifact_decimal(intercept),
+    )
 
 
 def _fit_signed_coefficients(
@@ -852,7 +1072,10 @@ def _fit_signed_coefficients(
         for index in range(width):
             coefficients[index] -= Decimal("0.04") * gradients[index]
     # AdaptiveSession applies raw signed features and the frozen prematch offset.
-    return tuple(coefficient / scale for coefficient, scale in zip(coefficients, scales, strict=True))
+    return tuple(
+        _artifact_decimal(coefficient / scale)
+        for coefficient, scale in zip(coefficients, scales, strict=True)
+    )
 
 
 def _probability_logit(probability: Decimal) -> Decimal:
@@ -866,31 +1089,42 @@ def _adaptive_artifact(
     *,
     cutoff: datetime,
     source_digest: str,
-    l2: Decimal,
+    match_l2: Decimal,
+    point_l2: Decimal,
     iterations: int,
 ) -> AdaptiveArtifact:
     rows = tuple(row for match in train for row in match.adaptive_rows)
-    by_match_count = {match.match_id: len(match.adaptive_rows) for match in train}
-    match_features = tuple(row.features for row in rows)
+    dependent_indices = {ADAPTIVE_FEATURE_ORDER.index(name) for name in ARTIFACT_DEPENDENT_FEATURES}
+    match_features = tuple(
+        tuple(_ZERO if index in dependent_indices else value for index, value in enumerate(row.features))
+        for row in rows
+    )
     match_labels = tuple(row.label for row in rows)
-    match_weights = tuple(row.point_weight / Decimal(by_match_count[row.match_id]) for row in rows)
+    match_weights = _equal_match_weights(rows, base_weights=tuple(row.point_weight for row in rows))
     prematch_offsets = tuple(_probability_logit(row.prematch_probability) for row in rows)
     match_coefficients = _fit_signed_coefficients(
         match_features,
         match_labels,
-        l2=l2,
+        l2=match_l2,
         iterations=iterations,
         weights=match_weights,
         offsets=prematch_offsets,
     )
     point_indices = tuple(ADAPTIVE_FEATURE_ORDER.index(name) for name in POINT_FEATURE_ORDER)
-    point_features = tuple(tuple(row.features[index] for index in point_indices) for row in rows)
+    point_dependent_indices = {POINT_FEATURE_ORDER.index(name) for name in POINT_ARTIFACT_DEPENDENT_FEATURES}
+    point_features = tuple(
+        tuple(
+            _ZERO if output_index in point_dependent_indices else row.features[adaptive_index]
+            for output_index, adaptive_index in enumerate(point_indices)
+        )
+        for row in rows
+    )
     point_labels = tuple(1 if row.point_winner is PlayerSide.A else 0 for row in rows)
-    point_weights = tuple(_ONE / Decimal(by_match_count[row.match_id]) for row in rows)
+    point_weights = _equal_match_weights(rows)
     point_coefficients = _fit_signed_coefficients(
         point_features,
         point_labels,
-        l2=l2,
+        l2=point_l2,
         iterations=iterations,
         weights=point_weights,
     )
@@ -914,6 +1148,8 @@ def predict_adaptive_match(artifact: AdaptiveArtifact, row: AdaptiveTrainingRow)
         row.__post_init__()
     except ValueError as error:
         raise TrainingError("adaptive_prediction_row_invalid") from error
+    if row.artifact_digest != artifact.artifact_digest:
+        raise TrainingError("adaptive_artifact_pin_mismatch")
     with localcontext() as context:
         context.prec = _PRECISION
         context.rounding = ROUND_HALF_EVEN
@@ -921,12 +1157,26 @@ def predict_adaptive_match(artifact: AdaptiveArtifact, row: AdaptiveTrainingRow)
         return sigmoid(_probability_logit(probability) + linear_score(artifact.coefficients, row.features))
 
 
+def _predict_adaptive_candidate(artifact: AdaptiveArtifact, row: AdaptiveTrainingRow) -> Decimal:
+    """Score artifact-independent validation state under a not-yet-deployed candidate."""
+    dependent_indices = {ADAPTIVE_FEATURE_ORDER.index(name) for name in ARTIFACT_DEPENDENT_FEATURES}
+    features = tuple(
+        _ZERO if index in dependent_indices else value
+        for index, value in enumerate(row.features)
+    )
+    return sigmoid(
+        _probability_logit(row.prematch_probability)
+        + linear_score(artifact.coefficients, features)
+    )
+
+
 def _trade_artifact(
     train: tuple[CompletedMatchInput, ...],
     *,
     cutoff: datetime,
     source_digest: str,
-    l2: Decimal,
+    l2_by_head: dict[str, Decimal],
+    selections: tuple[HeadSelection, ...],
     iterations: int,
 ) -> TradeValueArtifact:
     all_rows = tuple(row for match in train for row in match.trade_rows)
@@ -937,18 +1187,43 @@ def _trade_artifact(
         pnl_rows = tuple(row for row in rows if row.label_status is LabelStatus.AVAILABLE)
         if not pnl_rows:
             raise TrainingError("available_pnl_rows_required")
-        all_features = tuple(_normalized(row.features, normalization) for row in rows)
-        pnl_features = tuple(_normalized(row.features, normalization) for row in pnl_rows)
+        dependent_indices = {TRADE_FEATURE_ORDER.index(name) for name in _TRADE_ARTIFACT_DEPENDENT_FEATURES}
+        all_features = tuple(
+            tuple(_ZERO if index in dependent_indices else value for index, value in enumerate(_normalized(row.features, normalization)))
+            for row in rows
+        )
+        pnl_features = tuple(
+            tuple(_ZERO if index in dependent_indices else value for index, value in enumerate(_normalized(row.features, normalization)))
+            for row in pnl_rows
+        )
+        all_weights = _equal_match_weights(rows)
+        pnl_weights = _equal_match_weights(pnl_rows)
         profit_targets = tuple(_ONE if row.net_pnl > 0 else _ZERO for row in pnl_rows)  # type: ignore[operator]
         pnl_targets = tuple(row.net_pnl for row in pnl_rows)  # type: ignore[misc]
         no_fill_targets = tuple(_ONE if row.label_status is LabelStatus.NO_FILL else _ZERO for row in rows)
         censor_targets = tuple(_ONE if row.label_status in {LabelStatus.CENSORED, LabelStatus.PARTIAL} else _ZERO for row in rows)
         models.append(TradeHorizonModel(
             horizon_seconds=horizon,
-            profit_head=_fit_linear_head(pnl_features, profit_targets, l2=l2, iterations=iterations, logistic=True),
-            pnl_head=_fit_linear_head(pnl_features, pnl_targets, l2=l2, iterations=iterations, logistic=False),
-            no_fill_head=_fit_linear_head(all_features, no_fill_targets, l2=l2, iterations=iterations, logistic=True),
-            censor_head=_fit_linear_head(all_features, censor_targets, l2=l2, iterations=iterations, logistic=True),
+            profit_head=_fit_linear_head(
+                pnl_features, profit_targets,
+                l2=l2_by_head[f"trade_{horizon}_profit"], iterations=iterations,
+                logistic=True, weights=pnl_weights,
+            ),
+            pnl_head=_fit_linear_head(
+                pnl_features, pnl_targets,
+                l2=l2_by_head[f"trade_{horizon}_pnl"], iterations=iterations,
+                logistic=False, weights=pnl_weights,
+            ),
+            no_fill_head=_fit_linear_head(
+                all_features, no_fill_targets,
+                l2=l2_by_head[f"trade_{horizon}_no_fill"], iterations=iterations,
+                logistic=True, weights=all_weights,
+            ),
+            censor_head=_fit_linear_head(
+                all_features, censor_targets,
+                l2=l2_by_head[f"trade_{horizon}_censor"], iterations=iterations,
+                logistic=True, weights=all_weights,
+            ),
             classification_sample_count=len(rows),
             classification_match_count=len({row.match_id for row in rows}),
             pnl_sample_count=len(pnl_rows),
@@ -959,9 +1234,9 @@ def _trade_artifact(
         source_digest=source_digest,
         normalization=normalization,
         horizon_models=tuple(models),
-        chosen_l2=l2,
+        selections=selections,
         sample_count=len(all_rows),
-        match_count=len(train),
+        match_count=len({row.match_id for row in all_rows}),
     )
 
 
@@ -973,12 +1248,16 @@ def _head_value(head: LinearHead, features: tuple[Decimal, ...]) -> Decimal:
     return head.intercept + linear_score(head.coefficients, features)
 
 
-def _predict_trade_unchecked(artifact: TradeValueArtifact, row: TradeValueRow) -> TradePrediction:
+def _predict_trade_unchecked(
+    artifact: TradeValueArtifact,
+    predictor: TradePredictorInput,
+    horizon_seconds: int,
+) -> TradePrediction:
     try:
-        model = next(model for model in artifact.horizon_models if model.horizon_seconds == row.horizon_seconds)
+        model = next(model for model in artifact.horizon_models if model.horizon_seconds == horizon_seconds)
     except StopIteration as error:
         raise TrainingError("trade_horizon_unsupported") from error
-    features = _normalized(row.features, artifact.normalization)
+    features = _normalized(predictor.features, artifact.normalization)
     return TradePrediction(
         probability_profit=_head_probability(model.profit_head, features),
         expected_net_pnl=_head_value(model.pnl_head, features),
@@ -987,17 +1266,38 @@ def _predict_trade_unchecked(artifact: TradeValueArtifact, row: TradeValueRow) -
     )
 
 
-def predict_trade(artifact: TradeValueArtifact, row: TradeValueRow) -> TradePrediction:
-    if type(artifact) is not TradeValueArtifact or type(row) is not TradeValueRow:
+def _predict_trade_candidate(
+    artifact: TradeValueArtifact,
+    predictor: TradePredictorInput,
+    horizon_seconds: int,
+) -> TradePrediction:
+    """Score only the artifact-independent subspace during model selection."""
+    artifact.__post_init__()
+    return _predict_trade_unchecked(artifact, predictor, horizon_seconds)
+
+
+def predict_trade(
+    artifact: TradeValueArtifact,
+    predictor: TradePredictorInput,
+    horizon_seconds: int,
+) -> TradePrediction:
+    """Predict from causal decision-time inputs; future targets are inaccessible."""
+    if type(artifact) is not TradeValueArtifact or type(predictor) is not TradePredictorInput:
         raise TrainingError("trade_prediction_input_invalid")
     artifact.__post_init__()
-    row.__post_init__()
-    if artifact.cutoff >= row.observed_at:
-        raise TrainingError("trade_artifact_not_pre_observation")
+    predictor.__post_init__()
+    if type(horizon_seconds) is not int or horizon_seconds not in HORIZONS:
+        raise TrainingError("trade_horizon_unsupported")
+    if artifact.cutoff >= predictor.decision_at:
+        raise TrainingError("trade_artifact_not_pre_decision")
+    if dict(predictor.artifact_digests)["trade_value"] != artifact.artifact_digest:
+        raise TrainingError("trade_artifact_pin_mismatch")
+    if predictor.action_kind is ActionKind.WAIT:
+        return TradePrediction(_ZERO, _ZERO, _ZERO, _ZERO)
     with localcontext() as context:
         context.prec = _PRECISION
         context.rounding = ROUND_HALF_EVEN
-        return _predict_trade_unchecked(artifact, row)
+        return _predict_trade_unchecked(artifact, predictor, horizon_seconds)
 
 
 def _binary_loss(probability: Decimal, label: Decimal) -> Decimal:
@@ -1005,30 +1305,59 @@ def _binary_loss(probability: Decimal, label: Decimal) -> Decimal:
     return -(label * bounded.ln() + (_ONE - label) * (_ONE - bounded).ln())
 
 
-def _validation_score(
+def _objective_for(head_name: str) -> str:
+    return "equal_match_squared_error" if head_name.endswith("_pnl") else "equal_match_binary_log_loss"
+
+
+def _single_candidate_selections(l2: Decimal) -> tuple[HeadSelection, ...]:
+    return tuple(
+        HeadSelection(
+            head_name=head_name,
+            objective=_objective_for(head_name),
+            chosen_l2=l2,
+            validation_scores=((l2, _ZERO),),
+        )
+        for head_name in tuple(sorted(TRADE_HEADS))
+    )
+
+
+def _equal_match_loss(values: tuple[tuple[str, Decimal], ...]) -> Decimal:
+    if not values:
+        raise TrainingError("validation_targets_missing")
+    grouped: dict[str, list[Decimal]] = defaultdict(list)
+    for match_id, value in values:
+        grouped[match_id].append(value)
+    return sum(
+        (sum(grouped[match_id], _ZERO) / Decimal(len(grouped[match_id])) for match_id in sorted(grouped)),
+        _ZERO,
+    ) / Decimal(len(grouped))
+
+
+def _validation_scores(
     adaptive: AdaptiveArtifact,
     trade: TradeValueArtifact,
     validation: tuple[CompletedMatchInput, ...],
-) -> Decimal:
-    losses: list[Decimal] = []
+) -> dict[str, Decimal]:
+    losses: dict[str, list[tuple[str, Decimal]]] = defaultdict(list)
     point_indices = tuple(ADAPTIVE_FEATURE_ORDER.index(name) for name in POINT_FEATURE_ORDER)
     for match in validation:
         for row in match.adaptive_rows:
             point_features = tuple(row.features[index] for index in point_indices)
             point_probability = sigmoid(linear_score(adaptive.point_coefficients, point_features))
-            match_probability = predict_adaptive_match(adaptive, row)
-            losses.append(_binary_loss(point_probability, _ONE if row.point_winner is PlayerSide.A else _ZERO))
-            losses.append(_binary_loss(match_probability, Decimal(row.label)))
+            match_probability = _predict_adaptive_candidate(adaptive, row)
+            losses["adaptive_point"].append((match.match_id, _binary_loss(point_probability, _ONE if row.point_winner is PlayerSide.A else _ZERO)))
+            losses["adaptive_match"].append((match.match_id, _binary_loss(match_probability, Decimal(row.label))))
         for row in match.trade_rows:
-            prediction = _predict_trade_unchecked(trade, row)
-            losses.append(_binary_loss(prediction.probability_no_fill, _ONE if row.label_status is LabelStatus.NO_FILL else _ZERO))
-            losses.append(_binary_loss(prediction.probability_censored, _ONE if row.label_status in {LabelStatus.CENSORED, LabelStatus.PARTIAL} else _ZERO))
+            prediction = _predict_trade_candidate(trade, row.predictor, row.horizon_seconds)
+            prefix = f"trade_{row.horizon_seconds}"
+            losses[f"{prefix}_no_fill"].append((match.match_id, _binary_loss(prediction.probability_no_fill, _ONE if row.label_status is LabelStatus.NO_FILL else _ZERO)))
+            losses[f"{prefix}_censor"].append((match.match_id, _binary_loss(prediction.probability_censored, _ONE if row.label_status in {LabelStatus.CENSORED, LabelStatus.PARTIAL} else _ZERO)))
             if row.label_status is LabelStatus.AVAILABLE:
-                losses.append(_binary_loss(prediction.probability_profit, _ONE if row.net_pnl > 0 else _ZERO))  # type: ignore[operator]
-                losses.append((prediction.expected_net_pnl - row.net_pnl) ** 2)  # type: ignore[operator]
-    if not losses:
+                losses[f"{prefix}_profit"].append((match.match_id, _binary_loss(prediction.probability_profit, _ONE if row.net_pnl > 0 else _ZERO)))  # type: ignore[operator]
+                losses[f"{prefix}_pnl"].append((match.match_id, (prediction.expected_net_pnl - row.net_pnl) ** 2))  # type: ignore[operator]
+    if set(losses) != set(ALL_HEADS):
         raise TrainingError("validation_targets_missing")
-    return sum(losses, _ZERO) / Decimal(len(losses))
+    return {head_name: _equal_match_loss(tuple(losses[head_name])) for head_name in ALL_HEADS}
 
 
 def _train_models_in_context(dataset: TrainingDataset, config: TrainingConfig) -> TrainingResult:
@@ -1037,43 +1366,84 @@ def _train_models_in_context(dataset: TrainingDataset, config: TrainingConfig) -
     by_id = {match.match_id: match for match in matches}
     train = tuple(by_id[match_id] for match_id in partitions.train_match_ids)
     validation = tuple(by_id[match_id] for match_id in partitions.validation_match_ids)
+    sampled_train = tuple(match for match in train if match.adaptive_rows and match.trade_rows)
+    sampled_validation = tuple(match for match in validation if match.adaptive_rows and match.trade_rows)
+    if len(sampled_train) < config.min_train_matches:
+        raise TrainingError("insufficient_sampled_train_matches")
+    if not sampled_validation:
+        raise TrainingError("validation_targets_missing")
     source_matches = train + validation
     input_digest = digest("training_inputs", source_matches)
-    cutoff = max(match.terminal.ended_at for match in validation)
-    candidates: list[tuple[Decimal, Decimal, AdaptiveArtifact, TradeValueArtifact]] = []
+    selection_digest = digest("selection_training_inputs", train)
+    selection_cutoff = max(match.terminal.ended_at for match in train)
+    if selection_cutoff >= min(match.started_at for match in validation):
+        raise TrainingError("selection_artifact_not_pre_validation")
+    candidate_scores: dict[Decimal, dict[str, Decimal]] = {}
     for candidate in config.l2_candidates:
         adaptive = _adaptive_artifact(
             train,
-            cutoff=cutoff,
-            source_digest=input_digest,
-            l2=candidate,
+            cutoff=selection_cutoff,
+            source_digest=selection_digest,
+            match_l2=candidate,
+            point_l2=candidate,
             iterations=config.iterations,
         )
         trade = _trade_artifact(
             train,
-            cutoff=cutoff,
-            source_digest=input_digest,
-            l2=candidate,
+            cutoff=selection_cutoff,
+            source_digest=selection_digest,
+            l2_by_head={head_name: candidate for head_name in TRADE_HEADS},
+            selections=_single_candidate_selections(candidate),
             iterations=config.iterations,
         )
-        score = _validation_score(adaptive, trade, validation)
-        candidates.append((score, candidate, adaptive, trade))
-    chosen_score, chosen_l2, adaptive, trade = min(candidates, key=lambda item: (item[0], item[1]))
-    del chosen_score
+        candidate_scores[candidate] = _validation_scores(adaptive, trade, validation)
+    selections = tuple(
+        HeadSelection(
+            head_name=head_name,
+            objective=_objective_for(head_name),
+            chosen_l2=min(
+                ((candidate, candidate_scores[candidate][head_name]) for candidate in config.l2_candidates),
+                key=lambda item: (item[1], item[0]),
+            )[0],
+            validation_scores=tuple(
+                (candidate, candidate_scores[candidate][head_name])
+                for candidate in config.l2_candidates
+            ),
+        )
+        for head_name in ALL_HEADS
+    )
+    selected_l2 = {selection.head_name: selection.chosen_l2 for selection in selections}
+    cutoff = max(match.terminal.ended_at for match in validation)
+    adaptive = _adaptive_artifact(
+        source_matches,
+        cutoff=cutoff,
+        source_digest=input_digest,
+        match_l2=selected_l2["adaptive_match"],
+        point_l2=selected_l2["adaptive_point"],
+        iterations=config.iterations,
+    )
+    trade_selections = tuple(selection for selection in selections if selection.head_name in TRADE_HEADS)
+    trade = _trade_artifact(
+        source_matches,
+        cutoff=cutoff,
+        source_digest=input_digest,
+        l2_by_head={head_name: selected_l2[head_name] for head_name in TRADE_HEADS},
+        selections=trade_selections,
+        iterations=config.iterations,
+    )
     artifacts = ModelArtifacts.create(
         partition_digest=partitions.partition_digest,
         input_digest=input_digest,
-        chosen_l2=chosen_l2,
+        selections=selections,
         adaptive=adaptive,
         trade_value=trade,
-        adaptive_sample_count=sum(len(match.adaptive_rows) for match in train),
-        adaptive_match_count=len(train),
+        adaptive_sample_count=sum(len(match.adaptive_rows) for match in source_matches),
+        adaptive_match_count=len({row.match_id for match in source_matches for row in match.adaptive_rows}),
     )
     return TrainingResult(
         partitions=partitions,
         artifacts=artifacts,
-        chosen_l2=chosen_l2,
-        validation_scores=tuple((candidate, score) for score, candidate, _, _ in candidates),
+        selections=selections,
     )
 
 

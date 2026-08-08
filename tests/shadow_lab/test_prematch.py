@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, fields, replace
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from hashlib import sha256
 import unittest
 
+from inci_shadow_lab.canonical import digest
 from inci_shadow_lab.math_model import (
     fit_logistic_calibration,
     logistic_loss,
@@ -16,7 +17,9 @@ from inci_shadow_lab.prematch import (
     ENRICHED_COLUMNS,
     ArtifactUseError,
     CsvSchemaError,
+    PrematchArtifact,
     PrematchCovariates,
+    PrematchTrainingError,
     bootstrap_artifact,
     build_training_examples,
     parse_historical_csv,
@@ -27,9 +30,13 @@ from inci_shadow_lab.prematch import (
 
 UTC = timezone.utc
 CUTOFF = datetime(2026, 1, 1, tzinfo=UTC)
+V2_BASE_COLUMNS = (
+    "match_id", "start_time_utc", "tour", "surface", "is_doubles", "best_of",
+    "player_a_id", "player_b_id", "winner_id",
+)
 
 
-def csv_bytes(rows: tuple[tuple[str, ...], ...], columns: tuple[str, ...] = BASE_COLUMNS) -> bytes:
+def csv_bytes(rows: tuple[tuple[str, ...], ...], columns: tuple[str, ...] = V2_BASE_COLUMNS) -> bytes:
     lines = [",".join(columns), *(",".join(row) for row in rows)]
     return ("\n".join(lines) + "\n").encode("ascii")
 
@@ -42,11 +49,59 @@ def row(
     player_a: str,
     player_b: str,
     winner: str,
+    *,
+    is_doubles: str = "false",
+    best_of: str = "3",
 ) -> tuple[str, ...]:
-    return match_id, started, tour, surface, player_a, player_b, winner
+    return match_id, started, tour, surface, is_doubles, best_of, player_a, player_b, winner
+
+
+def artifact_values(artifact: PrematchArtifact) -> dict[str, object]:
+    return {
+        field.name: getattr(artifact, field.name)
+        for field in fields(PrematchArtifact)
+        if field.name != "artifact_digest"
+    }
+
+
+def resigned_artifact(artifact: PrematchArtifact, **changes: object) -> PrematchArtifact:
+    values = artifact_values(artifact)
+    values.update(changes)
+    return PrematchArtifact(
+        artifact_digest=digest("prematch_artifact", values),
+        **values,  # type: ignore[arg-type]
+    )
+
+
+def resign_in_place(artifact: PrematchArtifact) -> None:
+    object.__setattr__(artifact, "artifact_digest", digest("prematch_artifact", artifact_values(artifact)))
 
 
 class HistoricalCsvTests(unittest.TestCase):
+    def test_parser_accepts_explicit_atp_wta_singles_best_of_three_scope(self) -> None:
+        for tour in ("ATP", "WTA"):
+            with self.subTest(tour=tour):
+                raw = csv_bytes((row(f"{tour}-m1", "2025-01-01T00:00:00Z", tour, "HARD", "a", "b", "a"),))
+                try:
+                    match = parse_historical_csv(raw).matches[0]
+                except CsvSchemaError as error:
+                    self.fail(f"eligible {tour} singles BO3 row rejected: {error}")
+                self.assertIs(match.is_doubles, False)
+                self.assertEqual(match.best_of, 3)
+
+    def test_parser_rejects_every_nonliteral_singles_best_of_three_value(self) -> None:
+        invalid_scope = (
+            {"is_doubles": "true"},
+            {"is_doubles": "False"},
+            {"best_of": "5"},
+            {"best_of": "03"},
+        )
+        for change in invalid_scope:
+            with self.subTest(change=change), self.assertRaises(CsvSchemaError):
+                parse_historical_csv(csv_bytes((row(
+                    "m1", "2025-01-01T00:00:00Z", "ATP", "HARD", "a", "b", "a", **change,
+                ),)))
+
     def test_parser_pins_exact_schema_types_and_raw_identity(self) -> None:
         raw = csv_bytes((row("m1", "2025-01-01T00:00:00Z", "ATP", "HARD", "a", "b", "a"),))
 
@@ -94,10 +149,10 @@ class HistoricalCsvTests(unittest.TestCase):
         self.assertEqual(match.serve_win_rate_a, Decimal("0.65"))
 
         bad_rows = (
-            enriched[:8] + ("",) + enriched[9:],
-            enriched[:8] + ("10.5",) + enriched[9:],
-            enriched[:10] + ("1.01",) + enriched[11:],
-            enriched[:7] + ("2025-01-02T00:00:00Z",) + enriched[8:],
+            enriched[:10] + ("",) + enriched[11:],
+            enriched[:10] + ("10.5",) + enriched[11:],
+            enriched[:12] + ("1.01",) + enriched[13:],
+            enriched[:9] + ("2025-01-02T00:00:00Z",) + enriched[10:],
         )
         for bad in bad_rows:
             with self.subTest(bad=bad), self.assertRaises(CsvSchemaError):
@@ -105,6 +160,44 @@ class HistoricalCsvTests(unittest.TestCase):
 
 
 class CausalEloTests(unittest.TestCase):
+    def test_training_revalidates_forged_dataset_metadata(self) -> None:
+        mutations = (
+            ("id_namespace", "unreviewed-ids:v1"),
+            ("schema_digest", "0" * 64),
+            ("source_digest", "not-a-digest"),
+        )
+        for name, value in mutations:
+            with self.subTest(name=name):
+                dataset = parse_historical_csv(csv_bytes((row(
+                    "m1", "2025-01-01T00:00:00Z", "ATP", "HARD", "a", "b", "a",
+                ),)))
+                object.__setattr__(dataset, name, value)
+                with self.assertRaises(PrematchTrainingError):
+                    train_prematch(dataset, cutoff=CUTOFF)
+
+    def test_training_revalidates_forged_match_eligibility(self) -> None:
+        for name, value in (("is_doubles", True), ("best_of", 5)):
+            with self.subTest(name=name):
+                dataset = parse_historical_csv(csv_bytes((row(
+                    "m1", "2025-01-01T00:00:00Z", "ATP", "HARD", "a", "b", "a",
+                ),)))
+                object.__setattr__(dataset.matches[0], name, value)
+                with self.assertRaises(PrematchTrainingError):
+                    train_prematch(dataset, cutoff=CUTOFF)
+
+    def test_training_rejects_valid_looking_row_content_changed_after_raw_parse(self) -> None:
+        raw = csv_bytes((row(
+            "m1", "2025-01-01T00:00:00Z", "ATP", "HARD", "a", "b", "a",
+        ),))
+        dataset = parse_historical_csv(raw)
+
+        # The replacement winner is still a valid participant, so ordinary
+        # field/domain validation cannot detect that it disagrees with raw.
+        object.__setattr__(dataset.matches[0], "winner_id", "b")
+
+        with self.assertRaises(PrematchTrainingError):
+            train_prematch(dataset, cutoff=CUTOFF)
+
     def test_cutoff_excludes_future_rows_from_training_state(self) -> None:
         past = row("past", "2025-01-01T00:00:00Z", "ATP", "HARD", "a", "b", "a")
         future = row("future", "2027-01-01T00:00:00Z", "ATP", "HARD", "b", "a", "b")
@@ -193,6 +286,150 @@ class PrematchArtifactTests(unittest.TestCase):
         self.assertFalse(self.artifact.edge_claim)
         with self.assertRaises(FrozenInstanceError):
             self.artifact.match_count = 99  # type: ignore[misc]
+
+    def test_artifact_retains_training_ids_that_authenticate_its_cutoff(self) -> None:
+        expected_ids = ("m1", "m2", "m3")
+        self.assertEqual(getattr(self.artifact, "training_match_ids", None), expected_ids)
+        self.assertEqual(
+            self.artifact.cutoff_digest,
+            digest("prematch_training_cutoff", {"cutoff": CUTOFF, "match_ids": expected_ids}),
+        )
+
+    def test_constructor_rejects_digest_consistent_invalid_metadata(self) -> None:
+        invalid = (
+            {"artifact_version": "prematch-artifact-v1"},
+            {"training_kind": "unknown"},
+            {"claim_status": "EDGE"},
+            {"edge_claim": True},
+            {"id_namespace": "unreviewed-ids:v1"},
+        )
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(ArtifactUseError):
+                resigned_artifact(self.artifact, **changes)
+        with self.assertRaises(ArtifactUseError):
+            replace(self.artifact, cutoff=datetime(2026, 1, 1))
+
+    def test_constructor_binds_schema_feature_order_and_cutoff_digest(self) -> None:
+        invalid = (
+            {"schema_columns": tuple(reversed(BASE_COLUMNS))},
+            {"schema_digest": "0" * 64},
+            {"feature_order": tuple(reversed(self.artifact.feature_order))},
+            {"cutoff_digest": "0" * 64},
+        )
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(ArtifactUseError):
+                resigned_artifact(self.artifact, **changes)
+
+    def test_constructor_rejects_invalid_trained_sources_ids_and_counts(self) -> None:
+        source = self.artifact.source_digests[0]
+        duplicate_ids = ("m1", "m1", "m3")
+        invalid = (
+            {"source_digests": ()},
+            {"source_digests": (source, source)},
+            {"source_digests": ("b" * 64, "a" * 64)},
+            {
+                "training_match_ids": duplicate_ids,
+                "cutoff_digest": digest("prematch_training_cutoff", {"cutoff": CUTOFF, "match_ids": duplicate_ids}),
+            },
+            {"match_count": 2},
+            {"sample_count": 5},
+        )
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(ArtifactUseError):
+                resigned_artifact(self.artifact, **changes)
+
+    def test_constructor_rejects_nonfinite_duplicate_or_unsorted_nested_models(self) -> None:
+        model = self.artifact.tour_models[0]
+        bootstrap = bootstrap_artifact(
+            cutoff=CUTOFF,
+            supported_players=(("ATP", "a"), ("ATP", "b"), ("WTA", "c"), ("WTA", "d")),
+            supported_surfaces=("HARD",),
+        )
+        invalid_model_values = (
+            {"coefficients": (Decimal("NaN"),) + model.coefficients[1:]},
+            {"calibration_slope": Decimal("NaN")},
+            {"calibration_intercept": Decimal("NaN")},
+        )
+        for changes in invalid_model_values:
+            with self.subTest(changes=changes), self.assertRaises(ArtifactUseError):
+                replace(model, **changes)
+        invalid_models = (
+            (model, model),
+            tuple(reversed(bootstrap.tour_models)),
+        )
+        for models in invalid_models:
+            source = self.artifact if len(models) != 2 or models[0].tour == models[1].tour else bootstrap
+            with self.subTest(models=models), self.assertRaises(ArtifactUseError):
+                resigned_artifact(source, tour_models=models)
+
+    def test_constructor_rejects_nonfinite_duplicate_or_unsorted_nested_ratings(self) -> None:
+        rating = self.artifact.ratings[0]
+        with self.assertRaises(ArtifactUseError):
+            replace(rating, overall=Decimal("NaN"))
+        with self.assertRaises(ArtifactUseError):
+            replace(rating, surface_ratings=(("CLAY", Decimal("NaN")),) + rating.surface_ratings[1:])
+        with self.assertRaises(ArtifactUseError):
+            replace(rating, surface_ratings=tuple(reversed(rating.surface_ratings)))
+        invalid_ratings = (
+            (rating, rating) + self.artifact.ratings[1:],
+            tuple(reversed(self.artifact.ratings)),
+            (replace(rating, last_match_at=CUTOFF),) + self.artifact.ratings[1:],
+        )
+        for ratings in invalid_ratings:
+            with self.subTest(ratings=ratings), self.assertRaises(ArtifactUseError):
+                resigned_artifact(self.artifact, ratings=ratings)
+
+    def test_constructor_rejects_unsorted_supported_scope_and_tampered_hyperparameters(self) -> None:
+        with self.assertRaises(ArtifactUseError):
+            resigned_artifact(
+                self.artifact,
+                supported_tour_surfaces=tuple(reversed(self.artifact.supported_tour_surfaces)),
+            )
+        hyperparameters = replace(self.artifact.hyperparameters)
+        object.__setattr__(hyperparameters, "elo_scale", Decimal("0"))
+        with self.assertRaises(ArtifactUseError):
+            resigned_artifact(self.artifact, hyperparameters=hyperparameters)
+
+    def test_constructor_rejects_non_neutral_bootstrap_state(self) -> None:
+        artifact = bootstrap_artifact(
+            cutoff=CUTOFF,
+            supported_players=(("ATP", "a"), ("ATP", "b")),
+            supported_surfaces=("HARD",),
+        )
+        model = artifact.tour_models[0]
+        rating = artifact.ratings[0]
+        invalid = (
+            {"source_digests": ("a" * 64,)},
+            {"tour_models": (replace(model, coefficients=(Decimal("1"),) + model.coefficients[1:]),)},
+            {"ratings": (replace(rating, overall=Decimal("1501")),) + artifact.ratings[1:]},
+            {"match_count": 1, "sample_count": 2},
+        )
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(ArtifactUseError):
+                resigned_artifact(artifact, **changes)
+
+    def test_constructor_rejects_an_invalid_outer_digest(self) -> None:
+        for value in ("0" * 64, 123):
+            with self.subTest(value=value):
+                try:
+                    replace(self.artifact, artifact_digest=value)  # type: ignore[arg-type]
+                except Exception as error:
+                    self.assertIsInstance(error, ArtifactUseError)
+                else:
+                    self.fail("invalid artifact digest accepted")
+
+    def test_prediction_revalidates_digest_consistent_postconstruction_tampering(self) -> None:
+        object.__setattr__(self.artifact, "sample_count", self.artifact.sample_count + 1)
+        resign_in_place(self.artifact)
+        with self.assertRaises(ArtifactUseError):
+            predict_prematch(
+                self.artifact,
+                match_start=datetime(2026, 2, 1, tzinfo=UTC),
+                tour="ATP",
+                surface="HARD",
+                player_a_id="a",
+                player_b_id="b",
+            )
 
     def test_artifact_arithmetic_is_independent_of_ambient_decimal_context(self) -> None:
         dataset = parse_historical_csv(self.raw)

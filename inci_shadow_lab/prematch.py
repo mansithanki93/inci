@@ -37,6 +37,8 @@ BASE_COLUMNS = (
     "start_time_utc",
     "tour",
     "surface",
+    "is_doubles",
+    "best_of",
     "player_a_id",
     "player_b_id",
     "winner_id",
@@ -63,8 +65,8 @@ ENRICHED_FEATURE_ORDER = BASE_FEATURE_ORDER + (
 )
 TOURS = ("ATP", "WTA")
 SURFACES = ("CLAY", "GRASS", "HARD")
-SCHEMA_VERSION = "normalized-prematch-csv-v1"
-ARTIFACT_VERSION = "prematch-artifact-v1"
+SCHEMA_VERSION = "normalized-prematch-csv-v2"
+ARTIFACT_VERSION = "prematch-artifact-v2"
 NO_EDGE_CLAIM = "NO_EDGE_CLAIM"
 ID_NAMESPACE = "historical-csv-v1"
 
@@ -116,12 +118,38 @@ def _schema_digest(columns: tuple[str, ...]) -> str:
     return digest("prematch_csv_schema", {"version": SCHEMA_VERSION, "columns": columns})
 
 
+def _artifact_identifier(value: object, name: str) -> str:
+    if type(value) is not str or not value or value != value.strip() or not value.isascii() or any(char.isspace() or not char.isprintable() for char in value):
+        raise ArtifactUseError(f"{name}_invalid")
+    return value
+
+
+def _artifact_decimal(value: object, name: str, *, minimum: Decimal | None = None) -> Decimal:
+    if type(value) is not Decimal or not value.is_finite() or (minimum is not None and value < minimum):
+        raise ArtifactUseError(f"{name}_invalid")
+    return value
+
+
+def _artifact_count(value: object, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ArtifactUseError(f"{name}_invalid")
+    return value
+
+
+def _artifact_sha256(value: object, name: str) -> str:
+    if type(value) is not str or _DIGEST_PATTERN.fullmatch(value) is None:
+        raise ArtifactUseError(f"{name}_invalid")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class HistoricalMatch:
     match_id: str
     started_at: datetime
     tour: str
     surface: str
+    is_doubles: bool
+    best_of: int
     player_a_id: str
     player_b_id: str
     winner_id: str
@@ -133,6 +161,39 @@ class HistoricalMatch:
     return_win_rate_a: Decimal | None = None
     return_win_rate_b: Decimal | None = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "started_at", _utc(self.started_at, "started_at", CsvSchemaError))
+        if self.tour not in TOURS or self.surface not in SURFACES:
+            raise CsvSchemaError("historical_match_scope_invalid")
+        if self.is_doubles is not False or type(self.best_of) is not int or self.best_of != 3:
+            raise CsvSchemaError("historical_match_eligibility_invalid")
+        for name in ("match_id", "player_a_id", "player_b_id", "winner_id"):
+            value = getattr(self, name)
+            if type(value) is not str:
+                raise CsvSchemaError(f"historical_{name}_invalid")
+            _identifier(value, f"historical_{name}")
+        if self.player_a_id == self.player_b_id or self.winner_id not in (self.player_a_id, self.player_b_id):
+            raise CsvSchemaError("historical_match_players_invalid")
+        optional = (
+            self.features_as_of, self.rank_a, self.rank_b, self.serve_win_rate_a,
+            self.serve_win_rate_b, self.return_win_rate_a, self.return_win_rate_b,
+        )
+        if all(value is None for value in optional):
+            return
+        if any(value is None for value in optional):
+            raise CsvSchemaError("historical_enriched_values_partial")
+        object.__setattr__(self, "features_as_of", _utc(self.features_as_of, "features_as_of", CsvSchemaError))
+        if self.features_as_of >= self.started_at:  # type: ignore[operator]
+            raise CsvSchemaError("historical_features_not_pre_start")
+        for name in ("rank_a", "rank_b"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise CsvSchemaError(f"historical_{name}_invalid")
+        for name in ("serve_win_rate_a", "serve_win_rate_b", "return_win_rate_a", "return_win_rate_b"):
+            value = getattr(self, name)
+            if type(value) is not Decimal or not value.is_finite() or value < _ZERO or value > _ONE:
+                raise CsvSchemaError(f"historical_{name}_invalid")
+
 
 @dataclass(frozen=True, slots=True)
 class HistoricalDataset:
@@ -140,7 +201,32 @@ class HistoricalDataset:
     columns: tuple[str, ...]
     schema_digest: str
     source_digest: str
+    raw_source: bytes
     matches: tuple[HistoricalMatch, ...]
+
+    def __post_init__(self) -> None:
+        if self.id_namespace != ID_NAMESPACE or type(self.columns) is not tuple or self.columns not in (BASE_COLUMNS, ENRICHED_COLUMNS):
+            raise CsvSchemaError("historical_dataset_schema_invalid")
+        if self.schema_digest != _schema_digest(self.columns):
+            raise CsvSchemaError("historical_dataset_schema_digest_invalid")
+        if type(self.source_digest) is not str or _DIGEST_PATTERN.fullmatch(self.source_digest) is None:
+            raise CsvSchemaError("historical_dataset_source_digest_invalid")
+        if type(self.raw_source) is not bytes or sha256(self.raw_source).hexdigest() != self.source_digest:
+            raise CsvSchemaError("historical_dataset_raw_source_invalid")
+        if type(self.matches) is not tuple or any(type(match) is not HistoricalMatch for match in self.matches):
+            raise CsvSchemaError("historical_dataset_matches_invalid")
+        seen: set[str] = set()
+        for match in self.matches:
+            match.__post_init__()
+            if match.match_id in seen:
+                raise CsvSchemaError("duplicate_match_id")
+            seen.add(match.match_id)
+            enriched = match.features_as_of is not None
+            if (self.columns == ENRICHED_COLUMNS) != enriched:
+                raise CsvSchemaError("historical_dataset_row_schema_mismatch")
+        parsed_columns, parsed_matches = _parse_historical_source(self.raw_source)
+        if parsed_columns != self.columns or parsed_matches != self.matches:
+            raise CsvSchemaError("historical_dataset_raw_content_mismatch")
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +298,29 @@ class PlayerRating:
     last_match_at: datetime | None
     recent_match_times: tuple[datetime, ...]
 
+    def __post_init__(self) -> None:
+        if self.tour not in TOURS:
+            raise ArtifactUseError("rating_tour_invalid")
+        _artifact_identifier(self.player_id, "rating_player_id")
+        _artifact_decimal(self.overall, "rating_overall")
+        if type(self.surface_ratings) is not tuple or not self.surface_ratings:
+            raise ArtifactUseError("rating_surfaces_invalid")
+        normalized_surfaces: list[tuple[str, Decimal]] = []
+        for pair in self.surface_ratings:
+            if type(pair) is not tuple or len(pair) != 2 or pair[0] not in SURFACES:
+                raise ArtifactUseError("rating_surface_invalid")
+            normalized_surfaces.append((pair[0], _artifact_decimal(pair[1], "rating_surface_value")))
+        if tuple(normalized_surfaces) != tuple(sorted(normalized_surfaces)) or len({surface for surface, _ in normalized_surfaces}) != len(normalized_surfaces):
+            raise ArtifactUseError("rating_surfaces_not_sorted_unique")
+        if self.last_match_at is not None:
+            object.__setattr__(self, "last_match_at", _utc(self.last_match_at, "rating_last_match_at", ArtifactUseError))
+        if type(self.recent_match_times) is not tuple:
+            raise ArtifactUseError("rating_recent_times_invalid")
+        normalized_times = tuple(_utc(value, "rating_recent_match_at", ArtifactUseError) for value in self.recent_match_times)
+        if normalized_times != tuple(sorted(normalized_times)) or (self.last_match_at is None and normalized_times) or (normalized_times and normalized_times[-1] > self.last_match_at):
+            raise ArtifactUseError("rating_recent_times_invalid")
+        object.__setattr__(self, "recent_match_times", normalized_times)
+
 
 @dataclass(frozen=True, slots=True)
 class TourModel:
@@ -222,6 +331,18 @@ class TourModel:
     sample_count: int
     match_count: int
 
+    def __post_init__(self) -> None:
+        if self.tour not in TOURS or type(self.coefficients) is not tuple or not self.coefficients:
+            raise ArtifactUseError("tour_model_invalid")
+        for index, coefficient in enumerate(self.coefficients):
+            _artifact_decimal(coefficient, f"tour_model_coefficient_{index}")
+        _artifact_decimal(self.calibration_slope, "calibration_slope", minimum=_ZERO)
+        _artifact_decimal(self.calibration_intercept, "calibration_intercept")
+        sample_count = _artifact_count(self.sample_count, "tour_model_sample_count")
+        match_count = _artifact_count(self.match_count, "tour_model_match_count")
+        if sample_count != 2 * match_count:
+            raise ArtifactUseError("tour_model_counts_inconsistent")
+
 
 @dataclass(frozen=True, slots=True)
 class PrematchArtifact:
@@ -231,6 +352,7 @@ class PrematchArtifact:
     edge_claim: bool
     cutoff: datetime
     cutoff_digest: str
+    training_match_ids: tuple[str, ...]
     id_namespace: str
     schema_columns: tuple[str, ...]
     schema_digest: str
@@ -244,6 +366,128 @@ class PrematchArtifact:
     match_count: int
     artifact_digest: str
 
+    def __post_init__(self) -> None:
+        if (
+            self.artifact_version != ARTIFACT_VERSION
+            or self.training_kind not in {"trained", "bootstrap"}
+            or self.claim_status != NO_EDGE_CLAIM
+            or self.edge_claim is not False
+            or self.id_namespace != ID_NAMESPACE
+        ):
+            raise ArtifactUseError("artifact_metadata_invalid")
+        object.__setattr__(self, "cutoff", _utc(self.cutoff, "artifact_cutoff", ArtifactUseError))
+        if type(self.training_match_ids) is not tuple:
+            raise ArtifactUseError("training_match_ids_invalid")
+        for match_id in self.training_match_ids:
+            _artifact_identifier(match_id, "training_match_id")
+        if len(set(self.training_match_ids)) != len(self.training_match_ids):
+            raise ArtifactUseError("training_match_ids_not_unique")
+        expected_cutoff_digest = digest(
+            "prematch_training_cutoff",
+            {"cutoff": self.cutoff, "match_ids": self.training_match_ids},
+        )
+        if self.cutoff_digest != expected_cutoff_digest:
+            raise ArtifactUseError("cutoff_digest_invalid")
+        if type(self.schema_columns) is not tuple or self.schema_columns not in (BASE_COLUMNS, ENRICHED_COLUMNS):
+            raise ArtifactUseError("artifact_schema_invalid")
+        if self.schema_digest != _schema_digest(self.schema_columns) or self.feature_order != _feature_order(self.schema_columns):
+            raise ArtifactUseError("artifact_schema_mismatch")
+        if type(self.source_digests) is not tuple:
+            raise ArtifactUseError("source_digests_invalid")
+        for index, source_digest in enumerate(self.source_digests):
+            _artifact_sha256(source_digest, f"source_digest_{index}")
+        if self.source_digests != tuple(sorted(self.source_digests)) or len(set(self.source_digests)) != len(self.source_digests):
+            raise ArtifactUseError("source_digests_not_sorted_unique")
+        if type(self.hyperparameters) is not PrematchHyperparameters:
+            raise ArtifactUseError("hyperparameters_invalid")
+        try:
+            self.hyperparameters.__post_init__()
+        except ValueError as error:
+            raise ArtifactUseError("hyperparameters_invalid") from error
+        if type(self.tour_models) is not tuple or not self.tour_models or any(type(model) is not TourModel for model in self.tour_models):
+            raise ArtifactUseError("tour_models_invalid")
+        for model in self.tour_models:
+            model.__post_init__()
+            if len(model.coefficients) != len(self.feature_order) or model.calibration_intercept != _ZERO:
+                raise ArtifactUseError("tour_model_schema_invalid")
+        model_tours = tuple(model.tour for model in self.tour_models)
+        if model_tours != tuple(sorted(model_tours)) or len(set(model_tours)) != len(model_tours):
+            raise ArtifactUseError("tour_models_not_sorted_unique")
+        if type(self.ratings) is not tuple or not self.ratings or any(type(rating) is not PlayerRating for rating in self.ratings):
+            raise ArtifactUseError("ratings_invalid")
+        for rating in self.ratings:
+            rating.__post_init__()
+            if rating.last_match_at is not None and rating.last_match_at >= self.cutoff:
+                raise ArtifactUseError("rating_not_pre_cutoff")
+            if any(played_at >= self.cutoff for played_at in rating.recent_match_times):
+                raise ArtifactUseError("rating_recent_time_not_pre_cutoff")
+        rating_keys = tuple((rating.tour, rating.player_id) for rating in self.ratings)
+        if rating_keys != tuple(sorted(rating_keys)) or len(set(rating_keys)) != len(rating_keys):
+            raise ArtifactUseError("ratings_not_sorted_unique")
+        if type(self.supported_tour_surfaces) is not tuple or not self.supported_tour_surfaces:
+            raise ArtifactUseError("supported_scope_invalid")
+        for pair in self.supported_tour_surfaces:
+            if type(pair) is not tuple or len(pair) != 2 or pair[0] not in TOURS or pair[1] not in SURFACES:
+                raise ArtifactUseError("supported_scope_invalid")
+        if self.supported_tour_surfaces != tuple(sorted(self.supported_tour_surfaces)) or len(set(self.supported_tour_surfaces)) != len(self.supported_tour_surfaces):
+            raise ArtifactUseError("supported_scope_not_sorted_unique")
+        supported_from_ratings = {
+            (rating.tour, surface)
+            for rating in self.ratings
+            for surface, _ in rating.surface_ratings
+        }
+        supported_tours = {tour for tour, _ in self.supported_tour_surfaces}
+        if (
+            set(self.supported_tour_surfaces) != supported_from_ratings
+            or set(model_tours) != supported_tours
+            or {rating.tour for rating in self.ratings} != supported_tours
+        ):
+            raise ArtifactUseError("artifact_scope_inconsistent")
+        sample_count = _artifact_count(self.sample_count, "artifact_sample_count")
+        match_count = _artifact_count(self.match_count, "artifact_match_count")
+        if (
+            sample_count != 2 * match_count
+            or len(self.training_match_ids) != match_count
+            or sum(model.sample_count for model in self.tour_models) != sample_count
+            or sum(model.match_count for model in self.tour_models) != match_count
+        ):
+            raise ArtifactUseError("artifact_counts_inconsistent")
+        if self.training_kind == "bootstrap":
+            if (
+                self.schema_columns != BASE_COLUMNS
+                or self.source_digests
+                or self.training_match_ids
+                or sample_count != 0
+                or match_count != 0
+                or any(
+                    model.sample_count != 0
+                    or model.match_count != 0
+                    or any(coefficient != _ZERO for coefficient in model.coefficients)
+                    or model.calibration_slope != _ONE
+                    or model.calibration_intercept != _ZERO
+                    for model in self.tour_models
+                )
+                or any(
+                    rating.overall != self.hyperparameters.initial_rating
+                    or any(value != self.hyperparameters.initial_rating for _, value in rating.surface_ratings)
+                    or rating.last_match_at is not None
+                    or rating.recent_match_times
+                    for rating in self.ratings
+                )
+            ):
+                raise ArtifactUseError("bootstrap_artifact_not_neutral")
+        elif (
+            not self.source_digests
+            or not self.training_match_ids
+            or match_count == 0
+            or any(model.match_count == 0 for model in self.tour_models)
+            or any(rating.last_match_at is None for rating in self.ratings)
+        ):
+            raise ArtifactUseError("trained_artifact_incomplete")
+        _artifact_sha256(self.artifact_digest, "artifact_digest")
+        if digest("prematch_artifact", _artifact_payload(self)) != self.artifact_digest:
+            raise ArtifactUseError("artifact_digest_invalid")
+
 
 @dataclass(slots=True)
 class _PlayerState:
@@ -252,13 +496,7 @@ class _PlayerState:
     match_times: list[datetime]
 
 
-def parse_historical_csv(raw: bytes) -> HistoricalDataset:
-    """Parse one of the two exact normalized CSV schemas.
-
-    The base schema has only match results. The enriched schema is an all-or-none
-    extension with one explicit pre-start timestamp for ranks and aggregate
-    service/return rates. Headers may not be reordered or extended.
-    """
+def _parse_historical_source(raw: bytes) -> tuple[tuple[str, ...], tuple[HistoricalMatch, ...]]:
     if type(raw) is not bytes or not raw:
         raise CsvSchemaError("raw_csv_invalid")
     try:
@@ -288,6 +526,8 @@ def parse_historical_csv(raw: bytes) -> HistoricalDataset:
             raise CsvSchemaError(f"row_{row_number}_tour_invalid")
         if surface not in SURFACES:
             raise CsvSchemaError(f"row_{row_number}_surface_invalid")
+        if values["is_doubles"] != "false" or values["best_of"] != "3":
+            raise CsvSchemaError(f"row_{row_number}_eligibility_invalid")
         player_a = _identifier(values["player_a_id"], f"row_{row_number}_player_a")
         player_b = _identifier(values["player_b_id"], f"row_{row_number}_player_b")
         winner = _identifier(values["winner_id"], f"row_{row_number}_winner")
@@ -312,18 +552,44 @@ def parse_historical_csv(raw: bytes) -> HistoricalDataset:
             started_at=started_at,
             tour=tour,
             surface=surface,
+            is_doubles=False,
+            best_of=3,
             player_a_id=player_a,
             player_b_id=player_b,
             winner_id=winner,
             **optional,
         ))
+    return columns, tuple(matches)
+
+
+def parse_historical_csv(raw: bytes) -> HistoricalDataset:
+    """Parse one of the two exact normalized CSV schemas.
+
+    The base schema has only match results. The enriched schema is an all-or-none
+    extension with one explicit pre-start timestamp for ranks and aggregate
+    service/return rates. Headers may not be reordered or extended.  The raw
+    bytes remain attached so every later training boundary can reparse them and
+    prove that the typed rows still match their advertised SHA-256 source.
+    """
+    columns, matches = _parse_historical_source(raw)
     return HistoricalDataset(
         id_namespace=ID_NAMESPACE,
         columns=columns,
         schema_digest=_schema_digest(columns),
         source_digest=sha256(raw).hexdigest(),
-        matches=tuple(matches),
+        raw_source=raw,
+        matches=matches,
     )
+
+
+def _validate_training_dataset(dataset: object) -> HistoricalDataset:
+    if type(dataset) is not HistoricalDataset:
+        raise PrematchTrainingError("training_dataset_invalid")
+    try:
+        dataset.__post_init__()
+    except ValueError as error:
+        raise PrematchTrainingError("training_dataset_invalid") from error
+    return dataset
 
 
 def _feature_order(columns: tuple[str, ...]) -> tuple[str, ...]:
@@ -459,6 +725,7 @@ def build_training_examples(
     cutoff_at = _utc(cutoff, "cutoff", PrematchTrainingError)
     if type(dataset) is not HistoricalDataset or type(hyperparameters) is not PrematchHyperparameters:
         raise PrematchTrainingError("training_inputs_invalid")
+    _validate_training_dataset(dataset)
     return _replay(dataset, cutoff_at, hyperparameters)[0]
 
 
@@ -470,6 +737,7 @@ def _artifact_payload(artifact: PrematchArtifact) -> dict[str, object]:
         "edge_claim": artifact.edge_claim,
         "cutoff": artifact.cutoff,
         "cutoff_digest": artifact.cutoff_digest,
+        "training_match_ids": artifact.training_match_ids,
         "id_namespace": artifact.id_namespace,
         "schema_columns": artifact.schema_columns,
         "schema_digest": artifact.schema_digest,
@@ -485,8 +753,10 @@ def _artifact_payload(artifact: PrematchArtifact) -> dict[str, object]:
 
 
 def _make_artifact(**values: object) -> PrematchArtifact:
-    provisional = PrematchArtifact(artifact_digest="0" * 64, **values)  # type: ignore[arg-type]
-    return PrematchArtifact(artifact_digest=digest("prematch_artifact", _artifact_payload(provisional)), **values)  # type: ignore[arg-type]
+    return PrematchArtifact(
+        artifact_digest=digest("prematch_artifact", values),
+        **values,  # type: ignore[arg-type]
+    )
 
 
 def train_prematch(
@@ -511,6 +781,7 @@ def _train_prematch_in_context(
     cutoff_at = _utc(cutoff, "cutoff", PrematchTrainingError)
     if type(dataset) is not HistoricalDataset or type(hyperparameters) is not PrematchHyperparameters:
         raise PrematchTrainingError("training_inputs_invalid")
+    _validate_training_dataset(dataset)
     examples, states = _replay(dataset, cutoff_at, hyperparameters)
     if not examples:
         raise PrematchTrainingError("no_pre_cutoff_matches")
@@ -563,7 +834,8 @@ def _train_prematch_in_context(
         for (tour, player_id), state in sorted(states.items())
     )
     supported = tuple(sorted({(example.tour, example.surface) for example in examples}))
-    cutoff_digest = digest("prematch_training_cutoff", {"cutoff": cutoff_at, "match_ids": tuple(example.match_id for example in examples)})
+    training_match_ids = tuple(example.match_id for example in examples)
+    cutoff_digest = digest("prematch_training_cutoff", {"cutoff": cutoff_at, "match_ids": training_match_ids})
     return _make_artifact(
         artifact_version=ARTIFACT_VERSION,
         training_kind="trained",
@@ -571,6 +843,7 @@ def _train_prematch_in_context(
         edge_claim=False,
         cutoff=cutoff_at,
         cutoff_digest=cutoff_digest,
+        training_match_ids=training_match_ids,
         id_namespace=dataset.id_namespace,
         schema_columns=dataset.columns,
         schema_digest=dataset.schema_digest,
@@ -629,6 +902,7 @@ def bootstrap_artifact(
         edge_claim=False,
         cutoff=cutoff_at,
         cutoff_digest=cutoff_digest,
+        training_match_ids=(),
         id_namespace=ID_NAMESPACE,
         schema_columns=BASE_COLUMNS,
         schema_digest=_schema_digest(BASE_COLUMNS),
@@ -722,8 +996,7 @@ def _predict_prematch_in_context(
 ) -> Decimal:
     if type(artifact) is not PrematchArtifact:
         raise ArtifactUseError("artifact_type_invalid")
-    if not _DIGEST_PATTERN.fullmatch(artifact.artifact_digest) or digest("prematch_artifact", _artifact_payload(artifact)) != artifact.artifact_digest:
-        raise ArtifactUseError("artifact_digest_invalid")
+    artifact.__post_init__()
     start = _utc(match_start, "match_start", ArtifactUseError)
     if artifact.cutoff >= start:
         raise ArtifactUseError("artifact_cutoff_not_before_match")

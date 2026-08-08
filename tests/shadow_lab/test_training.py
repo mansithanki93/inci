@@ -8,15 +8,17 @@ from threading import Event, Thread
 import unittest
 from pathlib import Path
 
-from inci_shadow_lab.adaptive import ADAPTIVE_FEATURE_ORDER, AdaptiveArtifact, AdaptiveTrainingRow, bootstrap_adaptive_artifact
-from inci_shadow_lab.contracts import FillOutcome, LabelStatus, PlayerSide, Terminal, TerminalStatus
+from inci_shadow_lab.adaptive import ADAPTIVE_FEATURE_ORDER, POINT_FEATURE_ORDER, AdaptiveArtifact, AdaptiveTrainingRow, bootstrap_adaptive_artifact
+from inci_shadow_lab.contracts import ActionKind, FillOutcome, LabelStatus, PlayerSide, Terminal, TerminalStatus
 from inci_shadow_lab.training import (
     TRADE_FEATURE_ORDER,
     AtomicArtifactPublisher,
     CompletedMatchInput,
     ModelArtifacts,
+    TradeHorizonTarget,
+    TradePredictorInput,
+    TradeTrainingRow,
     TradeValueArtifact,
-    TradeValueRow,
     TrainingConfig,
     TrainingDataset,
     TrainingError,
@@ -43,7 +45,13 @@ def adaptive_row(match_id: str, index: int, *, winner_a: bool, conservation: boo
     values[ADAPTIVE_FEATURE_ORDER.index("sets_advantage_a")] = Decimal("1") if winner_a else Decimal("-1")
     values[ADAPTIVE_FEATURE_ORDER.index("games_advantage_a")] = Decimal("2") if winner_a else Decimal("-2")
     values[ADAPTIVE_FEATURE_ORDER.index("surprise_a")] = Decimal("0.5") if point_a else Decimal("-0.5")
-    values[ADAPTIVE_FEATURE_ORDER.index("conservation_returning_leader_low_pressure")] = Decimal("1") if conservation else Decimal("0")
+    if conservation:
+        outcome = Decimal("1") if point_a else Decimal("-1")
+        leader = Decimal("1") if winner_a else Decimal("-1")
+        values[ADAPTIVE_FEATURE_ORDER.index("server_a")] = -leader
+        values[ADAPTIVE_FEATURE_ORDER.index("break_advantage_a")] = leader
+        values[ADAPTIVE_FEATURE_ORDER.index("deciding_set")] = outcome
+        values[ADAPTIVE_FEATURE_ORDER.index("conservation_context_x_point_outcome_a")] = outcome
     return AdaptiveTrainingRow(
         match_id=match_id,
         artifact_digest=dict(PINS)["adaptive"],
@@ -71,6 +79,7 @@ def trade_features(*, profitable: bool, offset: Decimal = Decimal("0")) -> tuple
         "simulated_quantity": Decimal("2"),
         "latency_seconds": Decimal("5"),
         "fee": Decimal("0.04"),
+        "conservation_context_x_point_outcome_for_action": Decimal("0"),
     }
     return tuple(values[name] for name in TRADE_FEATURE_ORDER)
 
@@ -85,23 +94,55 @@ def trade_row(
     fill_outcome: FillOutcome = FillOutcome.FILLED,
     offset: Decimal = Decimal("0"),
     conservation: bool = False,
-) -> TradeValueRow:
+) -> TradeTrainingRow:
     pnl = (Decimal("0.30") if profitable else Decimal("-0.20")) if status is LabelStatus.AVAILABLE else None
-    return TradeValueRow(
-        row_id=f"trade-{match_id}-{horizon}",
-        match_id=match_id,
+    features = list(trade_features(profitable=profitable, offset=offset))
+    features[TRADE_FEATURE_ORDER.index("conservation_context_x_point_outcome_for_action")] = Decimal("1") if conservation else Decimal("0")
+    predictor = TradePredictorInput(
+        predictor_id=f"predictor-{match_id}",
+        opportunity_id=f"opportunity-{match_id}",
         action_id=f"action-{match_id}",
-        observed_at=BASE + timedelta(days=day, seconds=horizon),
+        match_id=match_id,
+        decision_at=BASE + timedelta(days=day),
         tour="ATP" if day % 2 == 0 else "WTA",
         surface="HARD" if day % 3 else "CLAY",
-        horizon_seconds=horizon,
         artifact_digests=PINS,
-        features=trade_features(profitable=profitable, offset=offset),
+        action_kind=ActionKind.BUY_A if profitable else ActionKind.BUY_B,
+        features=tuple(features),
+    )
+    target = TradeHorizonTarget(
+        row_id=f"trade-{match_id}-{horizon}",
+        predictor_id=predictor.predictor_id,
+        horizon_seconds=horizon,
+        target_at=predictor.decision_at + timedelta(seconds=horizon),
         fill_outcome=fill_outcome,
         label_status=status,
         net_pnl=pnl,
-        conservation_feature=Decimal("1") if conservation else Decimal("0"),
     )
+    return TradeTrainingRow(predictor, target)
+
+
+def with_predictor(row: TradeTrainingRow, **changes: object) -> TradeTrainingRow:
+    return replace(row, predictor=replace(row.predictor, **changes))
+
+
+def with_target(row: TradeTrainingRow, **changes: object) -> TradeTrainingRow:
+    return replace(row, target=replace(row.target, **changes))
+
+
+def with_decision(row: TradeTrainingRow, decision_at: datetime) -> TradeTrainingRow:
+    return TradeTrainingRow(
+        replace(row.predictor, decision_at=decision_at),
+        replace(row.target, target_at=decision_at + timedelta(seconds=row.horizon_seconds)),
+    )
+
+
+def predictor_for_artifact(row: TradeTrainingRow, artifact: TradeValueArtifact) -> TradePredictorInput:
+    pins = tuple(
+        (name, artifact.artifact_digest if name == "trade_value" else value)
+        for name, value in row.artifact_digests
+    )
+    return replace(row.predictor, artifact_digests=pins)
 
 
 def completed_match(index: int) -> CompletedMatchInput:
@@ -175,14 +216,97 @@ class PartitionTests(unittest.TestCase):
 
 
 class TrainingInputTests(unittest.TestCase):
+    def test_trade_prediction_input_is_unlabeled_and_targets_are_future_bound(self) -> None:
+        decision_at = BASE + timedelta(hours=1)
+        predictor = TradePredictorInput(
+            predictor_id="predictor-1",
+            opportunity_id="opportunity-1",
+            action_id="action-1",
+            match_id="match-1",
+            decision_at=decision_at,
+            tour="ATP",
+            surface="HARD",
+            artifact_digests=PINS,
+            action_kind=ActionKind.BUY_A,
+            features=trade_features(profitable=True),
+        )
+        target = TradeHorizonTarget(
+            row_id="target-1",
+            predictor_id=predictor.predictor_id,
+            horizon_seconds=30,
+            target_at=decision_at + timedelta(seconds=30),
+            fill_outcome=FillOutcome.FILLED,
+            label_status=LabelStatus.AVAILABLE,
+            net_pnl=Decimal("0.3"),
+        )
+
+        joined = TradeTrainingRow(predictor=predictor, target=target)
+
+        self.assertEqual(joined.predictor.decision_at, decision_at)
+        self.assertEqual(joined.target.target_at, decision_at + timedelta(seconds=30))
+        self.assertNotIn("net_pnl", TradePredictorInput.__dataclass_fields__)
+        self.assertNotIn("label_status", TradePredictorInput.__dataclass_fields__)
+        with self.assertRaises(TrainingError):
+            TradeTrainingRow(
+                predictor=predictor,
+                target=replace(target, target_at=decision_at + timedelta(seconds=31)),
+            )
+
+    def test_artifact_pin_set_is_exact_and_rejects_unreviewed_components(self) -> None:
+        row = dataset().matches[0].trade_rows[0]
+        extra_pins = tuple(sorted(row.artifact_digests + (("unreviewed_model", "d" * 64),)))
+
+        with self.assertRaises(TrainingError):
+            replace(row.predictor, artifact_digests=extra_pins)
+
+    def test_predict_trade_uses_decision_time_and_wait_is_zero_baseline(self) -> None:
+        artifact = bootstrap_trade_value_artifact(cutoff=BASE - timedelta(seconds=1))
+        exact_pins = tuple(
+            (name, artifact.artifact_digest if name == "trade_value" else value)
+            for name, value in PINS
+        )
+        common = dict(
+            predictor_id="predictor-1",
+            opportunity_id="opportunity-1",
+            action_id="action-1",
+            match_id="match-1",
+            decision_at=BASE,
+            tour="ATP",
+            surface="HARD",
+            artifact_digests=exact_pins,
+            features=trade_features(profitable=True),
+        )
+        buy = TradePredictorInput(action_kind=ActionKind.BUY_A, **common)
+        wait = TradePredictorInput(action_kind=ActionKind.WAIT, **{**common, "predictor_id": "predictor-wait", "action_id": "action-wait"})
+
+        buy_prediction = predict_trade(artifact, buy, 30)
+        wait_prediction = predict_trade(artifact, wait, 30)
+
+        self.assertEqual(buy_prediction.expected_net_pnl, Decimal("0"))
+        self.assertEqual(
+            (
+                wait_prediction.probability_profit,
+                wait_prediction.expected_net_pnl,
+                wait_prediction.probability_no_fill,
+                wait_prediction.probability_censored,
+            ),
+            (Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")),
+        )
+        with self.assertRaises(TrainingError):
+            predict_trade(replace(artifact, cutoff=BASE), buy, 30)
+        with self.assertRaises(TrainingError):
+            predict_trade(artifact, replace(buy, artifact_digests=PINS), 30)
+
     def test_trade_rows_reject_settlement_statuses_and_noninteraction_conservation_values(self) -> None:
         value = dataset().matches[0].trade_rows[0]
         with self.assertRaises(TrainingError):
-            replace(value, label_status=LabelStatus.UNRESOLVED, net_pnl=None)
+            with_target(value, label_status=LabelStatus.UNRESOLVED, net_pnl=None)
         with self.assertRaises(TrainingError):
-            replace(value, label_status=LabelStatus.VOID, net_pnl=None)
+            with_target(value, label_status=LabelStatus.VOID, net_pnl=None)
         with self.assertRaises(TrainingError):
-            replace(value, conservation_feature=Decimal("0.5"))
+            features = list(value.features)
+            features[TRADE_FEATURE_ORDER.index("conservation_context_x_point_outcome_for_action")] = Decimal("0.5")
+            with_predictor(value, features=tuple(features))
 
     def test_trade_features_reject_impossible_price_depth_and_time_domains(self) -> None:
         value = dataset().matches[0].trade_rows[0]
@@ -203,15 +327,16 @@ class TrainingInputTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(TrainingError):
                 features = list(value.features)
                 features[TRADE_FEATURE_ORDER.index(name)] = replacement
-                replace(value, features=tuple(features))
+                with_predictor(value, features=tuple(features))
 
     def test_each_horizon_row_timestamp_is_causal_and_in_seconds(self) -> None:
         first = dataset().matches[0]
         self.assertEqual(
-            tuple(row.observed_at - first.started_at for row in first.trade_rows),
+            tuple(row.target_at - first.started_at for row in first.trade_rows),
             tuple(timedelta(seconds=horizon) for horizon in HORIZONS),
         )
-        self.assertTrue(all(row.observed_at < first.terminal.ended_at for row in first.trade_rows))
+        self.assertTrue(all(row.decision_at == first.started_at for row in first.trade_rows))
+        self.assertTrue(all(row.target_at < first.terminal.ended_at for row in first.trade_rows))
 
     def test_training_refuses_any_active_or_noncompleted_match(self) -> None:
         with self.assertRaises(TrainingError):
@@ -232,7 +357,7 @@ class TrainingInputTests(unittest.TestCase):
         matches = list(dataset().matches)
         first = matches[0]
         trade = first.trade_rows[0]
-        object.__setattr__(trade, "net_pnl", None)
+        object.__setattr__(trade.target, "net_pnl", None)
         matches[0] = replace(first, trade_rows=(trade,) + first.trade_rows[1:])
         with self.assertRaises(TrainingError):
             train_models(TrainingDataset(tuple(matches), ()), CONFIG)
@@ -258,7 +383,7 @@ class TrainingInputTests(unittest.TestCase):
 
         matches = list(dataset().matches)
         first, second = matches[0], matches[1]
-        duplicate_action = tuple(replace(row, action_id=first.trade_rows[0].action_id) for row in second.trade_rows)
+        duplicate_action = tuple(with_predictor(row, action_id=first.trade_rows[0].action_id) for row in second.trade_rows)
         matches[1] = replace(second, trade_rows=duplicate_action)
         with self.assertRaises(TrainingError):
             train_models(TrainingDataset(tuple(matches), ()), CONFIG)
@@ -281,10 +406,9 @@ class TrainingInputTests(unittest.TestCase):
             train_models(TrainingDataset((replace(first, adaptive_rows=(bad_winner,) + first.adaptive_rows[1:]),) + dataset().matches[1:], ()), CONFIG)
 
         features = list(row.features)
-        features[ADAPTIVE_FEATURE_ORDER.index("conservation_returning_leader_low_pressure")] = Decimal("0.5")
-        bad_conservation = replace(row, features=tuple(features))
-        with self.assertRaises(TrainingError):
-            train_models(TrainingDataset((replace(first, adaptive_rows=(bad_conservation,) + first.adaptive_rows[1:]),) + dataset().matches[1:], ()), CONFIG)
+        features[ADAPTIVE_FEATURE_ORDER.index("conservation_context_x_point_outcome_a")] = Decimal("0.5")
+        with self.assertRaises(ValueError):
+            replace(row, features=tuple(features))
 
         features = list(row.features)
         features[ADAPTIVE_FEATURE_ORDER.index("surprise_a")] = Decimal("0")
@@ -295,7 +419,7 @@ class TrainingInputTests(unittest.TestCase):
     def test_every_action_has_every_required_horizon(self) -> None:
         matches = list(dataset().matches)
         first = matches[0]
-        split_action = replace(first.trade_rows[1], action_id="different-action")
+        split_action = with_predictor(first.trade_rows[1], action_id="different-action")
         matches[0] = replace(first, trade_rows=(first.trade_rows[0], split_action, first.trade_rows[2]))
         with self.assertRaises(TrainingError):
             train_models(TrainingDataset(tuple(matches), ()), CONFIG)
@@ -304,17 +428,15 @@ class TrainingInputTests(unittest.TestCase):
         matches = list(dataset().matches)
         first = matches[0]
         rows = list(first.trade_rows)
-        rows[2] = replace(rows[2], observed_at=first.started_at + timedelta(seconds=301))
-        matches[0] = replace(first, trade_rows=tuple(rows))
         with self.assertRaises(TrainingError):
-            train_models(TrainingDataset(tuple(matches), ()), CONFIG)
+            rows[2] = with_target(rows[2], target_at=first.started_at + timedelta(seconds=301))
 
     def test_action_time_must_be_in_match_but_later_targets_may_follow_terminal(self) -> None:
         matches = list(dataset().matches)
         first = matches[0]
         prestart_action = first.started_at - timedelta(seconds=10)
         rows = tuple(
-            replace(row, observed_at=prestart_action + timedelta(seconds=row.horizon_seconds))
+            with_decision(row, prestart_action)
             for row in first.trade_rows
         )
         matches[0] = replace(first, trade_rows=rows)
@@ -325,9 +447,8 @@ class TrainingInputTests(unittest.TestCase):
         first = matches[0]
         near_terminal_action = first.terminal.ended_at - timedelta(seconds=10)
         rows = tuple(
-            replace(
-                row,
-                observed_at=near_terminal_action + timedelta(seconds=row.horizon_seconds),
+            with_target(
+                with_decision(row, near_terminal_action),
                 label_status=LabelStatus.CENSORED,
                 net_pnl=None,
             )
@@ -342,7 +463,18 @@ class TrainingInputTests(unittest.TestCase):
         rows = list(first.trade_rows)
         features = list(rows[2].features)
         features[TRADE_FEATURE_ORDER.index("fair_value_edge")] += Decimal("0.1")
-        rows[2] = replace(rows[2], features=tuple(features))
+        rows[2] = with_predictor(rows[2], features=tuple(features))
+        matches[0] = replace(first, trade_rows=tuple(rows))
+        with self.assertRaises(TrainingError):
+            train_models(TrainingDataset(tuple(matches), ()), CONFIG)
+
+        matches = list(dataset().matches)
+        first = matches[0]
+        rows = list(first.trade_rows)
+        rows[1] = TradeTrainingRow(
+            replace(rows[1].predictor, predictor_id="different-predictor", opportunity_id="different-opportunity"),
+            replace(rows[1].target, predictor_id="different-predictor"),
+        )
         matches[0] = replace(first, trade_rows=tuple(rows))
         with self.assertRaises(TrainingError):
             train_models(TrainingDataset(tuple(matches), ()), CONFIG)
@@ -352,7 +484,7 @@ class TrainingInputTests(unittest.TestCase):
         first = matches[0]
         missing_trade = tuple(pin for pin in PINS if pin[0] != "trade_value")
         for row in first.trade_rows:
-            object.__setattr__(row, "artifact_digests", missing_trade)
+            object.__setattr__(row.predictor, "artifact_digests", missing_trade)
         matches[0] = replace(first, artifact_digests=missing_trade)
         with self.assertRaises(TrainingError):
             train_models(TrainingDataset(tuple(matches), ()), CONFIG)
@@ -366,20 +498,105 @@ class TrainingInputTests(unittest.TestCase):
 
         matches = list(dataset().matches)
         first = matches[0]
-        bad_trade = replace(first.trade_rows[0], artifact_digests=(("adaptive", "d" * 64),) + PINS[1:])
+        bad_trade = with_predictor(first.trade_rows[0], artifact_digests=(("adaptive", "d" * 64),) + PINS[1:])
         matches[0] = replace(first, trade_rows=(bad_trade,) + first.trade_rows[1:])
         with self.assertRaises(TrainingError):
             train_models(TrainingDataset(tuple(matches), ()), CONFIG)
 
         matches = list(dataset().matches)
         first = matches[0]
-        after_terminal = replace(first.trade_rows[0], observed_at=first.terminal.ended_at + timedelta(seconds=1))
-        matches[0] = replace(first, trade_rows=(after_terminal,) + first.trade_rows[1:])
+        after_terminal_at = first.terminal.ended_at + timedelta(seconds=1)
+        after_terminal = tuple(
+            with_decision(row, after_terminal_at)
+            for row in first.trade_rows
+        )
+        matches[0] = replace(first, trade_rows=after_terminal)
         with self.assertRaises(TrainingError):
             train_models(TrainingDataset(tuple(matches), ()), CONFIG)
 
 
 class ModelTrainingTests(unittest.TestCase):
+    def test_zero_opportunity_matches_remain_in_partitions_without_fabricated_samples(self) -> None:
+        original = dataset()
+        matches = list(original.matches)
+        matches[0] = replace(matches[0], adaptive_rows=(), trade_rows=())
+
+        result = train_models(TrainingDataset(tuple(matches), ()), CONFIG)
+
+        self.assertIn(matches[0].match_id, result.partitions.train_match_ids)
+        self.assertEqual(result.artifacts.adaptive_match_count, 5)
+        self.assertEqual(result.artifacts.trade_value.match_count, 5)
+
+        matches[1] = replace(matches[1], adaptive_rows=(), trade_rows=())
+        with self.assertRaisesRegex(TrainingError, "insufficient_sampled_train_matches"):
+            train_models(TrainingDataset(tuple(matches), ()), CONFIG)
+
+    def test_each_model_head_has_its_own_predeclared_validation_objective(self) -> None:
+        result = train_models(dataset(), CONFIG)
+        expected = {
+            "adaptive_match",
+            "adaptive_point",
+            *(f"trade_{horizon}_{head}" for horizon in HORIZONS for head in ("profit", "pnl", "no_fill", "censor")),
+        }
+
+        self.assertEqual({selection.head_name for selection in result.selections}, expected)
+        self.assertEqual(tuple(selection.head_name for selection in result.selections), tuple(sorted(expected)))
+        for selection in result.selections:
+            self.assertIn(selection.objective, {"equal_match_binary_log_loss", "equal_match_squared_error"})
+            self.assertEqual(
+                selection.chosen_l2,
+                min(selection.validation_scores, key=lambda item: (item[1], item[0]))[0],
+            )
+        self.assertFalse(hasattr(result, "chosen_l2"))
+
+    def test_trade_fitting_gives_each_independent_match_equal_total_weight(self) -> None:
+        original = dataset()
+        first = original.matches[0]
+        duplicate_rows = tuple(
+            TradeTrainingRow(
+                replace(
+                    row.predictor,
+                    predictor_id=f"{row.predictor.predictor_id}-duplicate",
+                    opportunity_id=f"{row.predictor.opportunity_id}-duplicate",
+                    action_id=f"{row.predictor.action_id}-duplicate",
+                ),
+                replace(
+                    row.target,
+                    row_id=f"{row.row_id}-duplicate",
+                    predictor_id=f"{row.predictor.predictor_id}-duplicate",
+                ),
+            )
+            for row in first.trade_rows
+        )
+        duplicated = TrainingDataset(
+            (replace(first, trade_rows=first.trade_rows + duplicate_rows),) + original.matches[1:],
+            (),
+        )
+
+        base_artifact = train_models(original, CONFIG).artifacts.trade_value
+        duplicated_artifact = train_models(duplicated, CONFIG).artifacts.trade_value
+
+        self.assertEqual(base_artifact.normalization, duplicated_artifact.normalization)
+        for base_model, duplicated_model in zip(base_artifact.horizon_models, duplicated_artifact.horizon_models, strict=True):
+            self.assertEqual(
+                (base_model.profit_head, base_model.pnl_head, base_model.no_fill_head, base_model.censor_head),
+                (duplicated_model.profit_head, duplicated_model.pnl_head, duplicated_model.no_fill_head, duplicated_model.censor_head),
+            )
+
+    def test_adaptive_leverage_weights_are_normalized_within_each_match(self) -> None:
+        original = dataset()
+        first = original.matches[0]
+        scaled = replace(
+            first,
+            adaptive_rows=tuple(replace(row, point_weight=row.point_weight * Decimal("100")) for row in first.adaptive_rows),
+        )
+
+        base = train_models(original, CONFIG).artifacts.adaptive
+        changed = train_models(TrainingDataset((scaled,) + original.matches[1:], ()), CONFIG).artifacts.adaptive
+
+        self.assertEqual(base.coefficients, changed.coefficients)
+        self.assertEqual(base.point_coefficients, changed.point_coefficients)
+
     def test_nested_bundle_cutoffs_counts_and_bootstrap_neutrality_are_strict(self) -> None:
         result = train_models(dataset(), CONFIG)
         adaptive = result.artifacts.adaptive
@@ -395,7 +612,7 @@ class ModelTrainingTests(unittest.TestCase):
             ModelArtifacts.create(
                 partition_digest=result.partitions.partition_digest,
                 input_digest=result.artifacts.input_digest,
-                chosen_l2=result.chosen_l2,
+                selections=result.selections,
                 adaptive=shifted_adaptive,
                 trade_value=trade,
                 adaptive_sample_count=result.artifacts.adaptive_sample_count,
@@ -414,7 +631,7 @@ class ModelTrainingTests(unittest.TestCase):
                 source_digest=trade.source_digest,
                 normalization=trade.normalization,
                 horizon_models=tuple(horizon_models),
-                chosen_l2=trade.chosen_l2,
+                selections=trade.selections,
                 sample_count=trade.sample_count,
                 match_count=trade.match_count,
             )
@@ -426,7 +643,7 @@ class ModelTrainingTests(unittest.TestCase):
             ModelArtifacts.create(
                 partition_digest="d" * 64,
                 input_digest=bootstrap_trade.source_digest,
-                chosen_l2=Decimal("0"),
+                selections=(),
                 adaptive=nonneutral_adaptive,
                 trade_value=bootstrap_trade,
                 adaptive_sample_count=0,
@@ -459,7 +676,8 @@ class ModelTrainingTests(unittest.TestCase):
             for head in (model.profit_head, model.pnl_head, model.no_fill_head, model.censor_head):
                 self.assertEqual(head.intercept, Decimal("0"))
                 self.assertEqual(head.coefficients, tuple(Decimal("0") for _ in TRADE_FEATURE_ORDER))
-        prediction = predict_trade(first, dataset().matches[0].trade_rows[0])
+        row = dataset().matches[0].trade_rows[0]
+        prediction = predict_trade(first, predictor_for_artifact(row, first), row.horizon_seconds)
         self.assertEqual(
             (
                 prediction.probability_profit,
@@ -474,13 +692,15 @@ class ModelTrainingTests(unittest.TestCase):
 
     def test_trade_artifact_refuses_inference_at_or_before_its_cutoff(self) -> None:
         result = train_models(dataset(), CONFIG)
+        row = dataset().matches[0].trade_rows[0]
         with self.assertRaises(TrainingError):
-            predict_trade(result.artifacts.trade_value, dataset().matches[0].trade_rows[0])
+            predict_trade(result.artifacts.trade_value, row.predictor, row.horizon_seconds)
 
     def test_match_head_keeps_each_rows_frozen_prematch_logit_offset(self) -> None:
         result = train_models(dataset(), CONFIG)
         high = replace(
             dataset().matches[0].adaptive_rows[0],
+            artifact_digest=result.artifacts.adaptive.artifact_digest,
             features=tuple(Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER),
             prematch_probability=Decimal("0.8"),
         )
@@ -492,6 +712,75 @@ class ModelTrainingTests(unittest.TestCase):
         self.assertLess(abs(high_probability - Decimal("0.8")), Decimal("1e-24"))
         self.assertLess(abs(low_probability - Decimal("0.2")), Decimal("1e-24"))
         self.assertEqual(high_probability + low_probability, Decimal("1"))
+
+    def test_public_adaptive_prediction_requires_the_exact_candidate_pin(self) -> None:
+        result = train_models(dataset(), CONFIG)
+        historical_row = dataset().matches[0].adaptive_rows[0]
+
+        with self.assertRaises(TrainingError):
+            predict_adaptive_match(result.artifacts.adaptive, historical_row)
+
+        pinned = replace(historical_row, artifact_digest=result.artifacts.adaptive.artifact_digest)
+        self.assertTrue(Decimal("0") < predict_adaptive_match(result.artifacts.adaptive, pinned) < Decimal("1"))
+
+    def test_selection_ignores_prior_artifact_dependent_validation_features(self) -> None:
+        original = dataset()
+        changed_matches = list(original.matches)
+        for position in (4, 5):
+            match = changed_matches[position]
+            adaptive_rows = []
+            for row in match.adaptive_rows:
+                features = list(row.features)
+                features[ADAPTIVE_FEATURE_ORDER.index("recent_server_residual_a")] += Decimal("7")
+                features[ADAPTIVE_FEATURE_ORDER.index("recent_return_residual_a")] -= Decimal("5")
+                adaptive_rows.append(replace(row, features=tuple(features)))
+            trade_rows = []
+            for row in match.trade_rows:
+                features = list(row.features)
+                features[TRADE_FEATURE_ORDER.index("fair_value_edge")] *= Decimal("-1")
+                trade_rows.append(with_predictor(row, features=tuple(features)))
+            changed_matches[position] = replace(
+                match,
+                adaptive_rows=tuple(adaptive_rows),
+                trade_rows=tuple(trade_rows),
+            )
+
+        base = train_models(original, CONFIG)
+        changed = train_models(TrainingDataset(tuple(changed_matches), ()), CONFIG)
+
+        dependent_adaptive = {
+            ADAPTIVE_FEATURE_ORDER.index("recent_server_residual_a"),
+            ADAPTIVE_FEATURE_ORDER.index("recent_return_residual_a"),
+            ADAPTIVE_FEATURE_ORDER.index("surprise_a"),
+        }
+        self.assertEqual(base.selections, changed.selections)
+        self.assertEqual(base.artifacts.adaptive.coefficients, changed.artifacts.adaptive.coefficients)
+        self.assertTrue(all(
+            base.artifacts.adaptive.coefficients[index] == Decimal("0")
+            for index in dependent_adaptive
+        ))
+        self.assertTrue(all(
+            base.artifacts.adaptive.point_coefficients[
+                POINT_FEATURE_ORDER.index(name)
+            ] == Decimal("0")
+            for name in {"recent_server_residual_a", "recent_return_residual_a"}
+        ))
+        edge_index = TRADE_FEATURE_ORDER.index("fair_value_edge")
+        self.assertEqual(base.artifacts.trade_value.normalization.means[edge_index], Decimal("0"))
+        self.assertEqual(base.artifacts.trade_value.normalization.scales[edge_index], Decimal("1"))
+        for base_model, changed_model in zip(
+            base.artifacts.trade_value.horizon_models,
+            changed.artifacts.trade_value.horizon_models,
+            strict=True,
+        ):
+            self.assertEqual(base_model, changed_model)
+            for head in (
+                base_model.profit_head,
+                base_model.pnl_head,
+                base_model.no_fill_head,
+                base_model.censor_head,
+            ):
+                self.assertEqual(head.coefficients[edge_index], Decimal("0"))
 
     def test_every_frozen_model_and_artifact_revalidates_tampering(self) -> None:
         result = train_models(dataset(), CONFIG)
@@ -517,15 +806,16 @@ class ModelTrainingTests(unittest.TestCase):
         )
         with self.assertRaises(TrainingError):
             replace(result, partitions=other_partitions)
-        candidates = tuple(candidate for candidate, _ in result.validation_scores)
-        reversed_choice = (
-            (candidates[0], Decimal("999")),
-            (candidates[1], Decimal("0")),
+        selection = result.selections[0]
+        candidates = tuple(candidate for candidate, _ in selection.validation_scores)
+        reversed_choice = tuple(
+            (candidate, Decimal("0") if candidate != selection.chosen_l2 else Decimal("999"))
+            for candidate in candidates
         )
         with self.assertRaises(TrainingError):
-            replace(result, validation_scores=reversed_choice)
+            replace(selection, validation_scores=reversed_choice)
         with self.assertRaises(TrainingError):
-            replace(result, validation_scores=((candidates[0],),))  # type: ignore[arg-type]
+            replace(selection, validation_scores=((candidates[0],),))  # type: ignore[arg-type]
 
     def test_adaptive_point_match_and_each_horizon_are_fitted_with_counts(self) -> None:
         result = train_models(dataset(), CONFIG)
@@ -533,11 +823,12 @@ class ModelTrainingTests(unittest.TestCase):
         self.assertEqual(result.artifacts.adaptive.feature_order, ADAPTIVE_FEATURE_ORDER)
         self.assertTrue(any(value != 0 for value in result.artifacts.adaptive.point_coefficients))
         self.assertTrue(any(value != 0 for value in result.artifacts.adaptive.coefficients))
-        self.assertEqual((result.artifacts.adaptive_sample_count, result.artifacts.adaptive_match_count), (8, 4))
+        self.assertEqual((result.artifacts.adaptive_sample_count, result.artifacts.adaptive_match_count), (12, 6))
         self.assertEqual(tuple(model.horizon_seconds for model in result.artifacts.trade_value.horizon_models), HORIZONS)
         for model in result.artifacts.trade_value.horizon_models:
-            self.assertEqual((model.pnl_sample_count, model.pnl_match_count), (4, 4))
-            prediction = predict_trade(result.artifacts.trade_value, dataset().matches[-1].trade_rows[HORIZONS.index(model.horizon_seconds)])
+            self.assertEqual((model.pnl_sample_count, model.pnl_match_count), (6, 6))
+            row = dataset().matches[-1].trade_rows[HORIZONS.index(model.horizon_seconds)]
+            prediction = predict_trade(result.artifacts.trade_value, predictor_for_artifact(row, result.artifacts.trade_value), row.horizon_seconds)
             self.assertGreater(prediction.probability_profit, Decimal("0"))
             self.assertLess(prediction.probability_profit, Decimal("1"))
             self.assertGreater(prediction.probability_no_fill, Decimal("0"))
@@ -558,10 +849,10 @@ class ModelTrainingTests(unittest.TestCase):
         result = train_models(TrainingDataset(tuple(matches), ()), CONFIG)
         by_horizon = {model.horizon_seconds: model for model in result.artifacts.trade_value.horizon_models}
 
-        self.assertEqual(by_horizon[30].classification_sample_count, 4)
-        self.assertEqual(by_horizon[30].pnl_sample_count, 3)
-        self.assertEqual(by_horizon[60].classification_sample_count, 4)
-        self.assertEqual(by_horizon[60].pnl_sample_count, 2)
+        self.assertEqual(by_horizon[30].classification_sample_count, 6)
+        self.assertEqual(by_horizon[30].pnl_sample_count, 5)
+        self.assertEqual(by_horizon[60].classification_sample_count, 6)
+        self.assertEqual(by_horizon[60].pnl_sample_count, 4)
 
     def test_hyperparameter_selection_and_artifacts_do_not_read_test_values(self) -> None:
         original = dataset()
@@ -573,14 +864,19 @@ class ModelTrainingTests(unittest.TestCase):
                 features = list(row.features)
                 features[ADAPTIVE_FEATURE_ORDER.index("elapsed_seconds_proxy")] += Decimal("1000")
                 adaptive.append(replace(row, features=tuple(features)))
-            trade = tuple(replace(row, features=trade_features(profitable=False, offset=Decimal("0.1")), net_pnl=Decimal("-999")) for row in item.trade_rows)
+            trade = tuple(
+                with_target(
+                    with_predictor(row, features=trade_features(profitable=False, offset=Decimal("0.1"))),
+                    net_pnl=Decimal("-999"),
+                )
+                for row in item.trade_rows
+            )
             poisoned_matches[position] = replace(item, adaptive_rows=tuple(adaptive), trade_rows=trade)
 
         first = train_models(original, CONFIG)
         second = train_models(TrainingDataset(tuple(poisoned_matches), ()), CONFIG)
 
-        self.assertEqual(first.chosen_l2, second.chosen_l2)
-        self.assertEqual(first.validation_scores, second.validation_scores)
+        self.assertEqual(first.selections, second.selections)
         self.assertEqual(first.artifacts, second.artifacts)
 
     def test_training_is_reproducible_across_ambient_decimal_context(self) -> None:
@@ -594,14 +890,18 @@ class ModelTrainingTests(unittest.TestCase):
         self.assertEqual(low, high)
 
         row = dataset().matches[-1]
+        pinned_adaptive_row = replace(
+            row.adaptive_rows[0],
+            artifact_digest=low.artifacts.adaptive.artifact_digest,
+        )
         with localcontext() as context:
             context.prec = 8
-            low_adaptive = predict_adaptive_match(low.artifacts.adaptive, row.adaptive_rows[0])
-            low_trade = predict_trade(low.artifacts.trade_value, row.trade_rows[0])
+            low_adaptive = predict_adaptive_match(low.artifacts.adaptive, pinned_adaptive_row)
+            low_trade = predict_trade(low.artifacts.trade_value, predictor_for_artifact(row.trade_rows[0], low.artifacts.trade_value), row.trade_rows[0].horizon_seconds)
         with localcontext() as context:
             context.prec = 50
-            high_adaptive = predict_adaptive_match(low.artifacts.adaptive, row.adaptive_rows[0])
-            high_trade = predict_trade(low.artifacts.trade_value, row.trade_rows[0])
+            high_adaptive = predict_adaptive_match(low.artifacts.adaptive, pinned_adaptive_row)
+            high_trade = predict_trade(low.artifacts.trade_value, predictor_for_artifact(row.trade_rows[0], low.artifacts.trade_value), row.trade_rows[0].horizon_seconds)
         self.assertEqual((low_adaptive, low_trade), (high_adaptive, high_trade))
 
 

@@ -7,6 +7,7 @@ import unittest
 
 from inci_shadow_lab.adaptive import (
     ADAPTIVE_FEATURE_ORDER,
+    POINT_FEATURE_ORDER,
     AdaptiveArtifact,
     AdaptiveError,
     AdaptiveSession,
@@ -85,10 +86,8 @@ class AdaptiveSessionTests(unittest.TestCase):
 
     def test_signed_features_swap_symmetrically_and_conservation_is_a_learned_interaction(self) -> None:
         coefficients = [Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER]
-        conservation = ADAPTIVE_FEATURE_ORDER.index("conservation_returning_leader_low_pressure")
+        conservation = ADAPTIVE_FEATURE_ORDER.index("conservation_context_x_point_outcome_a")
         coefficients[conservation] = Decimal("2")
-        coefficients[ADAPTIVE_FEATURE_ORDER.index("recent_server_residual_a")] = Decimal("0.3")
-        coefficients[ADAPTIVE_FEATURE_ORDER.index("recent_return_residual_a")] = Decimal("-0.2")
         break_before = live(score(sets_a=1, sets_b=1, games_a=3, games_b=2, points_a="40", points_b="30", server=PlayerSide.B), 0)
         break_after = live(score(sets_a=1, sets_b=1, games_a=4, games_b=2, points_a="0", points_b="0", server=PlayerSide.A), 30)
         session = AdaptiveSession(artifact(coefficients=tuple(coefficients)), prematch_probability=Decimal("0.5"), started_at=START)
@@ -107,7 +106,7 @@ class AdaptiveSessionTests(unittest.TestCase):
         prediction = session.predict(previous, current)
         mirrored = session.mirrored_prediction(previous, current)
 
-        self.assertEqual(prediction.feature("conservation_returning_leader_low_pressure"), Decimal("1"))
+        self.assertEqual(prediction.feature("conservation_context_x_point_outcome_a"), Decimal("-1"))
         self.assertEqual(prediction.probability_a + mirrored.probability_a, Decimal("1"))
         self.assertEqual((prediction.artifact_digest, mirrored.artifact_digest), (session._artifact.artifact_digest, session._artifact.artifact_digest))
         self.assertEqual(tuple(value for _, value in mirrored.features), tuple(-value for _, value in prediction.features))
@@ -137,8 +136,12 @@ class AdaptiveSessionTests(unittest.TestCase):
     def test_probability_and_ids_are_independent_of_ambient_decimal_context(self) -> None:
         values = []
         coefficients = [Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER]
-        coefficients[ADAPTIVE_FEATURE_ORDER.index("recent_server_residual_a")] = Decimal("0.12345678901234567890")
-        point_coefficients = tuple(Decimal("0.12345678901234567890") for _ in range(7))
+        coefficients[ADAPTIVE_FEATURE_ORDER.index("games_advantage_a")] = Decimal("0.12345678901234567890")
+        point_coefficients = tuple(
+            Decimal("0") if name in {"recent_server_residual_a", "recent_return_residual_a"}
+            else Decimal("0.12345678901234567890")
+            for name in POINT_FEATURE_ORDER
+        )
         for precision in (8, 28, 50):
             with localcontext() as context:
                 context.prec = precision
@@ -174,6 +177,84 @@ class AdaptiveSessionTests(unittest.TestCase):
         prediction = session.predict(duplicate, live(score(points_a="40", points_b="30"), 90))
         self.assertEqual(prediction.feature("recent_server_residual_a"), state[1] + state[2])
 
+    def test_rebase_reconstructs_break_balance_instead_of_preserving_stale_state(self) -> None:
+        session = AdaptiveSession(artifact(), prematch_probability=Decimal("0.6"), started_at=START)
+        before_break = live(score(games_a=3, games_b=2, points_a="40", points_b="30", server=PlayerSide.B), 0)
+        after_break = live(score(games_a=4, games_b=2, points_a="0", points_b="0", server=PlayerSide.A), 30)
+        session.predict(before_break, after_break)
+        self.assertEqual(
+            session.predict(after_break, live(score(games_a=4, games_b=2, points_a="15", points_b="0", server=PlayerSide.A), 60)).feature("break_advantage_a"),
+            Decimal("1"),
+        )
+
+        tied_after_gap = live(score(games_a=5, games_b=5, points_a="0", points_b="0", server=PlayerSide.A), 90)
+        session.rebase(tied_after_gap)
+        after_gap = session.predict(
+            tied_after_gap,
+            live(score(games_a=5, games_b=5, points_a="15", points_b="0", server=PlayerSide.A), 120),
+        )
+
+        self.assertEqual(after_gap.feature("break_advantage_a"), Decimal("0"))
+        self.assertEqual(after_gap.feature("conservation_context_x_point_outcome_a"), Decimal("0"))
+
+    def test_rebase_and_first_midset_prediction_derive_negative_break_balance(self) -> None:
+        previous = live(score(games_a=2, games_b=5, points_a="0", points_b="0", server=PlayerSide.A), 30)
+        current = live(score(games_a=2, games_b=5, points_a="15", points_b="0", server=PlayerSide.A), 60)
+
+        joined = AdaptiveSession(artifact(), prematch_probability=Decimal("0.5"), started_at=START)
+        first = joined.predict(previous, current)
+        rebased = AdaptiveSession(artifact(), prematch_probability=Decimal("0.5"), started_at=START)
+        rebased.rebase(previous)
+        replayed = rebased.predict(previous, current)
+
+        self.assertEqual(first.feature("break_advantage_a"), Decimal("-1"))
+        self.assertEqual(replayed.feature("break_advantage_a"), Decimal("-1"))
+        self.assertEqual(first.features, replayed.features)
+
+    def test_conservation_interaction_is_odd_point_outcome_only_inside_exact_context(self) -> None:
+        cases = (
+            # A leads by a break and returns: the feature follows A-oriented point outcome.
+            (score(games_a=5, games_b=2, points_a="0", points_b="0", server=PlayerSide.B), PlayerSide.A, Decimal("1")),
+            (score(games_a=5, games_b=2, points_a="0", points_b="0", server=PlayerSide.B), PlayerSide.B, Decimal("-1")),
+            # B leads by a break and returns: the same A orientation remains odd under a swap.
+            (score(games_a=2, games_b=5, points_a="0", points_b="0", server=PlayerSide.A), PlayerSide.A, Decimal("1")),
+            (score(games_a=2, games_b=5, points_a="0", points_b="0", server=PlayerSide.A), PlayerSide.B, Decimal("-1")),
+        )
+        for index, (before_score, winner, expected) in enumerate(cases):
+            before = live(before_score, 10 * index)
+            if winner is PlayerSide.A:
+                after_score = replace(before_score, points_a="15")
+            else:
+                after_score = replace(before_score, points_b="15")
+            after = live(after_score, 10 * index + 5)
+            session = AdaptiveSession(artifact(), prematch_probability=Decimal("0.5"), started_at=START)
+            session.rebase(before)
+
+            prediction = session.predict(before, after)
+
+            self.assertEqual(prediction.feature("conservation_context_x_point_outcome_a"), expected)
+
+        outside = (
+            score(sets_a=0, sets_b=0, games_a=5, games_b=2, points_a="0", points_b="0", server=PlayerSide.B),
+            score(games_a=4, games_b=2, points_a="40", points_b="30", server=PlayerSide.B),
+            score(games_a=5, games_b=2, points_a="0", points_b="0", server=PlayerSide.A),
+            score(games_a=5, games_b=4, points_a="0", points_b="0", server=PlayerSide.B),
+        )
+        for index, before_score in enumerate(outside, start=10):
+            before = live(before_score, index * 10)
+            after_score = (
+                replace(before_score, games_a=5, points_a="0", points_b="0", server=PlayerSide.A)
+                if before_score.points_a == "40"
+                else replace(before_score, points_a="15")
+            )
+            after = live(after_score, index * 10 + 5)
+            session = AdaptiveSession(artifact(), prematch_probability=Decimal("0.5"), started_at=START)
+            session.rebase(before)
+            self.assertEqual(
+                session.predict(before, after).feature("conservation_context_x_point_outcome_a"),
+                Decimal("0"),
+            )
+
     def test_leverage_and_point_surprise_are_prepoint_and_not_match_win_baseline(self) -> None:
         neutral = AdaptiveSession(artifact(), prematch_probability=Decimal("0.2"), started_at=START).predict(live(score(points_a="15", points_b="15"), 0), live(score(points_a="30", points_b="15"), 30))
         pressure = AdaptiveSession(artifact(), prematch_probability=Decimal("0.9"), started_at=START).predict(live(score(points_a="40", points_b="30", server=PlayerSide.B), 0), live(score(games_a=4, games_b=2, points_a="0", points_b="0", server=PlayerSide.A), 30))
@@ -182,6 +263,37 @@ class AdaptiveSessionTests(unittest.TestCase):
 
 
 class AdaptiveTrainingTests(unittest.TestCase):
+    def test_training_row_requires_exact_conservation_context_outcome_interaction(self) -> None:
+        from inci_shadow_lab.adaptive import AdaptiveTrainingRow
+
+        features = [Decimal("0") for _ in ADAPTIVE_FEATURE_ORDER]
+        for name, value in (
+            ("point_winner_a", Decimal("1")),
+            ("server_a", Decimal("-1")),
+            ("games_advantage_a", Decimal("2")),
+            ("break_advantage_a", Decimal("1")),
+            ("deciding_set", Decimal("1")),
+            ("surprise_a", Decimal("0.5")),
+            ("conservation_context_x_point_outcome_a", Decimal("1")),
+        ):
+            features[ADAPTIVE_FEATURE_ORDER.index(name)] = value
+        values = dict(
+            match_id="m-1",
+            artifact_digest="a" * 64,
+            prematch_probability=Decimal("0.5"),
+            transition_id="transition-conservation",
+            features=tuple(features),
+            label=1,
+            point_winner=PlayerSide.A,
+            point_weight=Decimal("1"),
+            point_probability_a=Decimal("0.5"),
+        )
+
+        AdaptiveTrainingRow(**values)
+        features[ADAPTIVE_FEATURE_ORDER.index("conservation_context_x_point_outcome_a")] = Decimal("0")
+        with self.assertRaises(AdaptiveError):
+            AdaptiveTrainingRow(**{**values, "features": tuple(features)})
+
     def test_training_row_rejects_zero_weight_and_wrong_feature_width(self) -> None:
         valid = dict(
             match_id="m-1", artifact_digest="a" * 64, prematch_probability=Decimal("0.5"),
