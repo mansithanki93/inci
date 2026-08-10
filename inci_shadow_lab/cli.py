@@ -50,13 +50,10 @@ def _parser() -> argparse.ArgumentParser:
             child.add_argument("--latency-ms", dest="latency_ms", type=int, default=500)
             child.add_argument("--max-staleness-ms", dest="max_staleness_ms", type=int, default=5_000)
             if command == "collect":
-                from .live_tennis_transport import COLLECTION_DAILY_ALLOWANCE
-
                 child.add_argument(
                     "--poll-count", dest="poll_count", type=int,
-                    # Same-day prepare consumes one collection-budget call;
-                    # collect then spends one metadata call before score polls.
-                    default=COLLECTION_DAILY_ALLOWANCE - 2,
+                    default=None,
+                    help="score polls (default: auto from today's remaining collection quota)",
                 )
                 child.add_argument(
                     "--post-roll-seconds", dest="post_roll_seconds", type=int,
@@ -155,7 +152,7 @@ def _collect_command(args: argparse.Namespace, services: object | None) -> str:
     from .operator import OperatorServices, collect
 
     dependencies = OperatorServices() if services is None else services
-    if type(args.poll_count) is not int:
+    if args.poll_count is not None and type(args.poll_count) is not int:
         _parser().error("collect requires --poll-count between 1 and 89")
     observations, opportunities = collect(
         workspace=Path(_required(args, "workspace")),
@@ -340,7 +337,10 @@ def _dry_run_command(
         if type(args.max_staleness_ms) is not int or args.max_staleness_ms < 1:
             raise ValueError("max_staleness_ms_invalid")
         if args.command == "collect":
-            if type(args.poll_count) is not int or not 1 <= args.poll_count < COLLECTION_DAILY_ALLOWANCE:
+            if args.poll_count is not None and (
+                type(args.poll_count) is not int
+                or not 1 <= args.poll_count < COLLECTION_DAILY_ALLOWANCE
+            ):
                 _parser().error("collect requires --poll-count between 1 and 89")
             if (
                 type(args.post_roll_seconds) is not int
@@ -359,7 +359,10 @@ def _dry_run_command(
                 workspace_root=approved.root,
             )
             live_tennis_api_key_from_environment()
-        return "local inputs and canonical digests valid"
+        detail = "local inputs and canonical digests valid"
+        if args.command == "collect" and args.poll_count is None:
+            detail += "; poll_count=auto"
+        return detail
     if args.command in {"train-adaptive", "train-trade-value"}:
         from decimal import Decimal
         from .dataset_builder import build_training_dataset

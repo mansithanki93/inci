@@ -404,7 +404,7 @@ def doctor_status(*, workspace: Path | str | None) -> str:
 def collect(
     *,
     workspace: Path | str,
-    poll_count: int,
+    poll_count: int | None,
     latency_ms: int,
     max_staleness_ms: int,
     services: OperatorServices,
@@ -414,8 +414,13 @@ def collect(
     if (
         # One metadata request plus score polls must fit the 90-call collection
         # allowance.  The transport's remaining ten calls are recovery-only.
-        type(poll_count) is not int
-        or not 1 <= poll_count < COLLECTION_DAILY_ALLOWANCE
+        (
+            poll_count is not None
+            and (
+                type(poll_count) is not int
+                or not 1 <= poll_count < COLLECTION_DAILY_ALLOWANCE
+            )
+        )
         or type(latency_ms) is not int or latency_ms < 0
         or type(max_staleness_ms) is not int or max_staleness_ms < 1
         or type(services) is not OperatorServices
@@ -439,6 +444,16 @@ def collect(
         ) as live, KalshiPublicTransport(
             session=services.kalshi_session, clock=services.clock,
         ) as kalshi, JsonlStore(approved.state_root) as store:
+            remaining_polls = (
+                COLLECTION_DAILY_ALLOWANCE - live.quota_used() - 1
+            )
+            if remaining_polls < 1 or (
+                poll_count is not None and poll_count > remaining_polls
+            ):
+                raise ValueError("collect_quota_remaining_insufficient")
+            effective_poll_count = (
+                remaining_polls if poll_count is None else poll_count
+            )
             match = normalize_match(live.get_match(binding.match_id))  # type: ignore[attr-defined]
             if match is None:
                 raise ValueError("provider_match_not_eligible")
@@ -467,7 +482,7 @@ def collect(
             deadline = services.monotonic()
             opportunities = 0
             final_book_capture = deadline
-            for index in range(poll_count):
+            for index in range(effective_poll_count):
                 now = services.monotonic()
                 if now < deadline:
                     services.sleep(deadline - now)
@@ -499,7 +514,7 @@ def collect(
                         outcome = started
                     opportunities += outcome.opportunity is not None
                 deadline += POLL_INTERVAL_SECONDS
-                if index + 1 < poll_count:
+                if index + 1 < effective_poll_count:
                     completed = services.monotonic()
                     while deadline <= completed:
                         deadline += POLL_INTERVAL_SECONDS
@@ -521,7 +536,7 @@ def collect(
                 runtime.label_horizons(
                     books=books, markets=markets, as_of=services.clock(),
                 )
-            return poll_count, opportunities
+            return effective_poll_count, opportunities
 
 
 def label_horizons(

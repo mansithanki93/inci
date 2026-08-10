@@ -1063,10 +1063,7 @@ class RealOperatorCommandTests(unittest.TestCase):
 
     def test_operator_collection_stops_at_90_but_settlement_uses_call_91(self) -> None:
         """The reserve is inaccessible to collect and remains available to terminal recovery."""
-        from inci_shadow_lab.live_tennis_transport import (
-            LiveTennisQuotaExceeded,
-            LiveTennisTransport,
-        )
+        from inci_shadow_lab.live_tennis_transport import LiveTennisTransport
         from inci_shadow_lab.operator import OperatorServices, collect, reconcile_settlement
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1087,7 +1084,7 @@ class RealOperatorCommandTests(unittest.TestCase):
             blocked_live, blocked_kalshi = _RouteSession([]), _RouteSession([])
             with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
                 with self.assertRaisesRegex(
-                    LiveTennisQuotaExceeded, "live_tennis_quota_exhausted",
+                    ValueError, "collect_quota_remaining_insufficient",
                 ):
                     collect(
                         workspace=workspace,
@@ -1447,13 +1444,91 @@ class RealOperatorCommandTests(unittest.TestCase):
             self.assertEqual(tuple(row["kind"] for row in transitions), ("gap",))
             self.assertEqual(actions, ())
 
-    def test_real_collect_defaults_to_the_same_day_prepare_budget(self) -> None:
-        """Prepare plus metadata plus default polls must fit the 90-call allowance."""
+    def test_real_collect_defaults_to_quota_aware_auto(self) -> None:
+        """Omitting the count must resolve against today's retained allowance."""
         from inci_shadow_lab.cli import _parser
 
         args = _parser().parse_args(["collect", "--workspace", "unused"])
-        self.assertEqual(args.poll_count, 88)
+        self.assertIsNone(args.poll_count)
         self.assertEqual(args.post_roll_seconds, 300)
+
+    def test_auto_poll_count_uses_remaining_allowance_before_any_get(self) -> None:
+        """Prior same-day attempts shrink auto; an explicit excess fails pre-network."""
+        from inci_shadow_lab.live_tennis_transport import LiveTennisTransport
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        first_score = {
+            "timestamp": "2026-08-07T12:00:00Z", "sets": [0, 0],
+            "games": [[0], [0]], "points": ["0", "0"], "server": 1,
+            "is_tiebreak": False,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / "workspace"
+            _approved_workspace(workspace)
+            quota_root = root / "quota"
+            timer = _Time()
+            with LiveTennisTransport(
+                session=_RouteSession([match_payload()] * 88),
+                ledger_root=quota_root,
+                api_key="test-provider-key",
+                clock=timer.clock,
+                daily_budget=90,
+            ) as transport:
+                for _ in range(88):
+                    transport.get_match("match-1")
+
+            blocked_live = _RouteSession([])
+            with patch.dict(
+                "os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"},
+                clear=False,
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "collect_quota_remaining_insufficient",
+                ):
+                    collect(
+                        workspace=workspace,
+                        poll_count=2,
+                        latency_ms=0,
+                        max_staleness_ms=5_000,
+                        services=OperatorServices(
+                            live_session=blocked_live,
+                            kalshi_session=_RouteSession([]),
+                            clock=timer.clock,
+                            monotonic=timer.monotonic,
+                            sleep=timer.sleep,
+                            quota_root=quota_root,
+                        ),
+                        post_roll_seconds=0,
+                    )
+            self.assertEqual(blocked_live.urls, [])
+
+            live = _RouteSession([match_payload(), first_score])
+            kalshi = _RouteSession([
+                _book_payload(), _book_payload(),
+                _active_market_payload("A-YES"),
+                _active_market_payload("B-YES"),
+            ])
+            with patch.dict(
+                "os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"},
+                clear=False,
+            ):
+                self.assertEqual(collect(
+                    workspace=workspace,
+                    poll_count=None,
+                    latency_ms=0,
+                    max_staleness_ms=5_000,
+                    services=OperatorServices(
+                        live_session=live,
+                        kalshi_session=kalshi,
+                        clock=timer.clock,
+                        monotonic=timer.monotonic,
+                        sleep=timer.sleep,
+                        quota_root=quota_root,
+                    ),
+                    post_roll_seconds=0,
+                ), (1, 0))
+            self.assertEqual(len(live.urls), 2)
 
     def test_label_horizons_fetches_public_books_and_persists_due_labels(self) -> None:
         """A target-time book remains usable when finalization happens after its 5s window."""
