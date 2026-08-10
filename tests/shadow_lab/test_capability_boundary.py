@@ -42,7 +42,7 @@ class CapabilityBoundaryTests(unittest.TestCase):
         expected = {
             collect: (
                 "workspace", "poll_count", "latency_ms",
-                "max_staleness_ms", "services",
+                "max_staleness_ms", "services", "post_roll_seconds",
             ),
             label_horizons: (
                 "workspace", "latency_ms", "max_staleness_ms", "services",

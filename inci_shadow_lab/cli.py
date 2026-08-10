@@ -49,11 +49,15 @@ def _parser() -> argparse.ArgumentParser:
             child.add_argument("--latency-ms", dest="latency_ms", type=int, default=500)
             child.add_argument("--max-staleness-ms", dest="max_staleness_ms", type=int, default=5_000)
             if command == "collect":
-                from .live_tennis_transport import DEFAULT_DAILY_BUDGET
+                from .live_tennis_transport import COLLECTION_DAILY_ALLOWANCE
 
                 child.add_argument(
                     "--poll-count", dest="poll_count", type=int,
-                    default=DEFAULT_DAILY_BUDGET - 1,
+                    default=COLLECTION_DAILY_ALLOWANCE - 1,
+                )
+                child.add_argument(
+                    "--post-roll-seconds", dest="post_roll_seconds", type=int,
+                    default=300,
                 )
         elif command in {"train-adaptive", "train-trade-value"}:
             child.add_argument("--match-store", dest="match_stores", action="append")
@@ -156,6 +160,7 @@ def _collect_command(args: argparse.Namespace, services: object | None) -> str:
         latency_ms=args.latency_ms,
         max_staleness_ms=args.max_staleness_ms,
         services=dependencies,  # type: ignore[arg-type]
+        post_roll_seconds=args.post_roll_seconds,
     )
     return f"observations={observations}; opportunities={opportunities}"
 
@@ -318,7 +323,7 @@ def _dry_run_command(
     if args.command in RUNTIME_COMMANDS:
         from .match_setup import load_approved_workspace
         from .live_tennis_transport import (
-            DEFAULT_DAILY_BUDGET,
+            COLLECTION_DAILY_ALLOWANCE,
             live_tennis_api_key_from_environment,
         )
         from .operator import (
@@ -332,8 +337,16 @@ def _dry_run_command(
         if type(args.max_staleness_ms) is not int or args.max_staleness_ms < 1:
             raise ValueError("max_staleness_ms_invalid")
         if args.command == "collect":
-            if type(args.poll_count) is not int or not 1 <= args.poll_count < DEFAULT_DAILY_BUDGET:
+            if type(args.poll_count) is not int or not 1 <= args.poll_count < COLLECTION_DAILY_ALLOWANCE:
                 _parser().error("collect requires --poll-count between 1 and 89")
+            if (
+                type(args.post_roll_seconds) is not int
+                or args.post_roll_seconds < 0
+                or args.post_roll_seconds % 30 != 0
+            ):
+                _parser().error(
+                    "collect requires --post-roll-seconds as a non-negative multiple of 30",
+                )
         if args.command in {"collect", "reconcile-settlement"}:
             dependencies = OperatorServices() if services is None else services
             if type(dependencies) is not OperatorServices:

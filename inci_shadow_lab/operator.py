@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import fcntl
 import os
+import stat
 import time
 from pathlib import Path
 from collections.abc import Callable, Mapping
-import tempfile
 
 from .kalshi_public import KalshiPublicTransport
 from .labels import HorizonLabeler, SettlementLabeler
 from .live_tennis import LiveTennisMatch, normalize_match, normalize_score
-from .live_tennis_transport import DEFAULT_DAILY_BUDGET, LiveTennisTransport
+from .live_tennis_transport import COLLECTION_DAILY_ALLOWANCE, LiveTennisTransport
 from .operator_io import load_prematch_artifact, load_training_result
 from .paper_broker import PaperBroker
 from .runtime import POLL_INTERVAL_SECONDS, PendingExecution, ShadowRuntime
 from .store import JsonlStore
+
+
+_HORIZON_MAX_LATENESS_SECONDS = 5
 
 
 def _now() -> datetime:
@@ -67,7 +72,9 @@ def _runtime(
             latency=timedelta(milliseconds=latency_ms),
             max_staleness=timedelta(milliseconds=max_staleness_ms),
         ),
-        horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)),
+        horizon_labeler=HorizonLabeler(
+            max_lateness=timedelta(seconds=_HORIZON_MAX_LATENESS_SECONDS),
+        ),
         settlement_labeler=SettlementLabeler(),
         sleep=services.sleep,
         clock=services.clock,
@@ -76,6 +83,50 @@ def _runtime(
 
 _QUOTA_LAYOUT_ENTRIES = frozenset({"raw", "derived", ".live_tennis_quota.lock"})
 _QUOTA_STREAM = "raw_live_tennis_quota_attempts.jsonl"
+_WORKSPACE_LOCK_SUFFIX = ".operator.lock"
+
+
+@contextmanager
+def _workspace_lock(workspace: Path | str, *, create_parent: bool = False):
+    root = Path(os.path.abspath(Path(workspace)))
+    if not root.name:
+        raise ValueError("workspace_lock_invalid")
+    lock_path = root.parent / f".{root.name}{_WORKSPACE_LOCK_SUFFIX}"
+    if create_parent:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise ValueError("workspace_lock_invalid") from error
+    try:
+        if lock_path.exists() and (
+            lock_path.is_symlink() or not stat.S_ISREG(lock_path.stat().st_mode)
+        ):
+            raise ValueError("workspace_lock_invalid")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(lock_path, flags, 0o600)
+    except ValueError:
+        raise
+    except OSError as error:
+        raise ValueError("workspace_lock_invalid") from error
+    try:
+        regular_lock = stat.S_ISREG(os.fstat(descriptor).st_mode)
+    except OSError as error:
+        os.close(descriptor)
+        raise ValueError("workspace_lock_invalid") from error
+    if not regular_lock:
+        os.close(descriptor)
+        raise ValueError("workspace_lock_invalid")
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("workspace_busy") from None
+        yield
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
 
 
 def _path_forms(path: Path) -> tuple[Path, Path]:
@@ -309,16 +360,14 @@ def prepare_match(
     requested_ticker_b = _proposal_text(player_b_ticker, "player_b_ticker")
     if requested_model_a == requested_model_b or requested_ticker_a == requested_ticker_b:
         raise ValueError("proposal_identifiers_not_distinct")
-    root = _proposal_workspace(workspace)
-    # Proposal preparation deliberately has no durable runtime state.  The
-    # provider quota ledger becomes shared operational state in the next task;
-    # until then this disposable ledger ensures the workspace contains only the
-    # reviewable proposal consumed by Task 2.
-    with tempfile.TemporaryDirectory(prefix="inci-shadow-prepare-") as temporary:
+    with _workspace_lock(workspace, create_parent=True):
+        root = _proposal_workspace(workspace)
+        quota_root = _quota_ledger_root(services, workspace_root=root)
         with LiveTennisTransport(
             session=services.live_session,
-            ledger_root=Path(temporary) / "quota",
+            ledger_root=quota_root,
             clock=services.clock,
+            daily_budget=COLLECTION_DAILY_ALLOWANCE,
         ) as live, KalshiPublicTransport(
             session=services.kalshi_session,
             clock=services.clock,
@@ -340,7 +389,7 @@ def prepare_match(
                 player_b_market=player_b_market,
                 prepared_at=services.clock(),
             )
-    write_operator_json(root / "proposal.json", proposal)
+        write_operator_json(root / "proposal.json", proposal)
     return proposal
 
 
@@ -354,7 +403,8 @@ def approve_match(
     """Publish an already reviewed local proposal without opening a transport."""
     from .match_setup import approve_proposal
 
-    return approve_proposal(workspace, proposal_digest, reviewed_by, reviewed_at)
+    with _workspace_lock(workspace):
+        return approve_proposal(workspace, proposal_digest, reviewed_by, reviewed_at)
 
 
 def doctor_status(*, workspace: Path | str | None) -> str:
@@ -400,93 +450,120 @@ def collect(
     latency_ms: int,
     max_staleness_ms: int,
     services: OperatorServices,
+    post_roll_seconds: int = 300,
 ) -> tuple[int, int]:
-    """Run a bounded fixed-cadence score/book collection session."""
+    """Run score collection, then public-evidence-only post-roll labeling."""
     if (
-        # One request resolves match metadata before score polling.  Keep the
-        # whole invocation within the transport's FREE-plan usable budget.
-        type(poll_count) is not int or not 1 <= poll_count < DEFAULT_DAILY_BUDGET
+        # One metadata request plus score polls must fit the 90-call collection
+        # allowance.  The transport's remaining ten calls are recovery-only.
+        type(poll_count) is not int
+        or not 1 <= poll_count < COLLECTION_DAILY_ALLOWANCE
         or type(latency_ms) is not int or latency_ms < 0
         or type(max_staleness_ms) is not int or max_staleness_ms < 1
         or type(services) is not OperatorServices
+        or type(post_roll_seconds) is not int
+        or post_roll_seconds < 0
+        or post_roll_seconds % POLL_INTERVAL_SECONDS != 0
     ):
         raise ValueError("collect_config_invalid")
     from .match_setup import load_approved_workspace
 
-    approved = load_approved_workspace(workspace)
-    binding, prematch = approved.binding, approved.prematch
-    adaptive, trade = approved.adaptive, approved.trade_value
-    quota_root = _quota_ledger_root(services, workspace_root=approved.root)
-    with LiveTennisTransport(
-        session=services.live_session,
-        ledger_root=quota_root,
-        clock=services.clock,
-    ) as live, KalshiPublicTransport(
-        session=services.kalshi_session, clock=services.clock,
-    ) as kalshi, JsonlStore(approved.state_root) as store:
-        match = normalize_match(live.get_match(binding.match_id))  # type: ignore[attr-defined]
-        if match is None:
-            raise ValueError("provider_match_not_eligible")
-        runtime = _runtime(
-            store=store, binding=binding, prematch=prematch, adaptive=adaptive,
-            trade=trade, latency_ms=latency_ms, max_staleness_ms=max_staleness_ms,
-            services=services,
-        )
-        runtime.start(match)
+    with _workspace_lock(workspace):
+        approved = load_approved_workspace(workspace)
+        binding, prematch = approved.binding, approved.prematch
+        adaptive, trade = approved.adaptive, approved.trade_value
+        quota_root = _quota_ledger_root(services, workspace_root=approved.root)
+        with LiveTennisTransport(
+            session=services.live_session,
+            ledger_root=quota_root,
+            clock=services.clock,
+            daily_budget=COLLECTION_DAILY_ALLOWANCE,
+        ) as live, KalshiPublicTransport(
+            session=services.kalshi_session, clock=services.clock,
+        ) as kalshi, JsonlStore(approved.state_root) as store:
+            match = normalize_match(live.get_match(binding.match_id))  # type: ignore[attr-defined]
+            if match is None:
+                raise ValueError("provider_match_not_eligible")
+            runtime = _runtime(
+                store=store, binding=binding, prematch=prematch, adaptive=adaptive,
+                trade=trade, latency_ms=latency_ms, max_staleness_ms=max_staleness_ms,
+                services=services,
+            )
+            runtime.start(match)
 
-        def capture_horizon_evidence() -> tuple[object, ...]:
-            current_books = _book_pair(kalshi, binding)
-            current_markets = _market_pair(kalshi, binding)
-            if any(True for _ in store.records("derived_actions")):
-                books, markets = _stored_horizon_evidence(
-                    runtime, store, books=current_books, markets=current_markets,
-                )
-                runtime.label_horizons(
-                    books=books,
-                    markets=markets,
-                    as_of=services.clock(),
-                )
-            return current_books
-
-        deadline = services.monotonic()
-        opportunities = 0
-        for index in range(poll_count):
-            now = services.monotonic()
-            if now < deadline:
-                services.sleep(deadline - now)
-            payload = live.get_score(binding.match_id)  # type: ignore[attr-defined]
-            received_at = services.clock()
-            snapshot = normalize_score(match, payload, received_at=received_at)
-            if snapshot is None:
-                runtime.record_score_gap(
-                    payload,
-                    received_at=received_at,
-                    reason=_score_gap_reason(payload),
-                )
-                capture_horizon_evidence()
-            else:
-                current_books = capture_horizon_evidence()
-                started = runtime.begin_decision(
-                    snapshot,
-                    raw_payload=payload,
-                    decision_books=current_books,
-                )
-                if isinstance(started, PendingExecution):
-                    if latency_ms:
-                        services.sleep(latency_ms / 1_000)
-                    outcome = runtime.complete_execution(
-                        started,
-                        execution_books=_book_pair(kalshi, binding),
+            def capture_horizon_evidence() -> tuple[tuple[object, ...], float]:
+                current_books = _book_pair(kalshi, binding)
+                book_capture_completed = services.monotonic()
+                current_markets = _market_pair(kalshi, binding)
+                if any(True for _ in store.records("derived_actions")):
+                    books, markets = _stored_horizon_evidence(
+                        runtime, store, books=current_books, markets=current_markets,
                     )
+                    runtime.label_horizons(
+                        books=books,
+                        markets=markets,
+                        as_of=services.clock(),
+                    )
+                return current_books, book_capture_completed
+
+            deadline = services.monotonic()
+            opportunities = 0
+            final_book_capture = deadline
+            for index in range(poll_count):
+                now = services.monotonic()
+                if now < deadline:
+                    services.sleep(deadline - now)
+                payload = live.get_score(binding.match_id)  # type: ignore[attr-defined]
+                received_at = services.clock()
+                snapshot = normalize_score(match, payload, received_at=received_at)
+                if snapshot is None:
+                    runtime.record_score_gap(
+                        payload,
+                        received_at=received_at,
+                        reason=_score_gap_reason(payload),
+                    )
+                    _, final_book_capture = capture_horizon_evidence()
                 else:
-                    outcome = started
-                opportunities += outcome.opportunity is not None
-            deadline += POLL_INTERVAL_SECONDS
-            if index + 1 < poll_count:
-                completed = services.monotonic()
-                while deadline <= completed:
-                    deadline += POLL_INTERVAL_SECONDS
-        return poll_count, opportunities
+                    current_books, final_book_capture = capture_horizon_evidence()
+                    started = runtime.begin_decision(
+                        snapshot,
+                        raw_payload=payload,
+                        decision_books=current_books,
+                    )
+                    if isinstance(started, PendingExecution):
+                        if latency_ms:
+                            services.sleep(latency_ms / 1_000)
+                        outcome = runtime.complete_execution(
+                            started,
+                            execution_books=_book_pair(kalshi, binding),
+                        )
+                    else:
+                        outcome = started
+                    opportunities += outcome.opportunity is not None
+                deadline += POLL_INTERVAL_SECONDS
+                if index + 1 < poll_count:
+                    completed = services.monotonic()
+                    while deadline <= completed:
+                        deadline += POLL_INTERVAL_SECONDS
+
+            deadline = final_book_capture + POLL_INTERVAL_SECONDS
+            for _ in range(post_roll_seconds // POLL_INTERVAL_SECONDS):
+                now = services.monotonic()
+                if now < deadline:
+                    services.sleep(deadline - now)
+                capture_horizon_evidence()
+                deadline += POLL_INTERVAL_SECONDS
+
+            # Exact +300 evidence is sufficient, but the existing label
+            # contract closes its five-second admissibility window before
+            # publishing.  No network request occurs during this grace wait.
+            if post_roll_seconds and any(True for _ in store.records("derived_actions")):
+                services.sleep(_HORIZON_MAX_LATENESS_SECONDS)
+                books, markets = _stored_horizon_evidence(runtime, store)
+                runtime.label_horizons(
+                    books=books, markets=markets, as_of=services.clock(),
+                )
+            return poll_count, opportunities
 
 
 def label_horizons(
@@ -505,34 +582,35 @@ def label_horizons(
         raise ValueError("label_config_invalid")
     from .match_setup import load_approved_workspace
 
-    approved = load_approved_workspace(workspace)
-    binding, prematch = approved.binding, approved.prematch
-    adaptive, trade = approved.adaptive, approved.trade_value
-    match = LiveTennisMatch(
-        binding.match_id, binding.tour.casefold(), binding.player_a_id,  # type: ignore[attr-defined]
-        binding.player_a_name, binding.player_b_id, binding.player_b_name,  # type: ignore[attr-defined]
-        3, "live", binding.surface.casefold(), binding.scheduled_at,  # type: ignore[attr-defined]
-    )
-    with KalshiPublicTransport(
-        session=services.kalshi_session, clock=services.clock,
-    ) as kalshi, JsonlStore(approved.state_root) as store:
-        runtime = _runtime(
-            store=store, binding=binding, prematch=prematch, adaptive=adaptive,
-            trade=trade, latency_ms=latency_ms, max_staleness_ms=max_staleness_ms,
-            services=services,
+    with _workspace_lock(workspace):
+        approved = load_approved_workspace(workspace)
+        binding, prematch = approved.binding, approved.prematch
+        adaptive, trade = approved.adaptive, approved.trade_value
+        match = LiveTennisMatch(
+            binding.match_id, binding.tour.casefold(), binding.player_a_id,  # type: ignore[attr-defined]
+            binding.player_a_name, binding.player_b_id, binding.player_b_name,  # type: ignore[attr-defined]
+            3, "live", binding.surface.casefold(), binding.scheduled_at,  # type: ignore[attr-defined]
         )
-        runtime.start(match)
-        current_books = _book_pair(kalshi, binding)
-        current_markets = _market_pair(kalshi, binding)
-        books, markets = _stored_horizon_evidence(
-            runtime, store, books=current_books, markets=current_markets,
-        )
-        labels = runtime.label_horizons(
-            books=books,
-            as_of=services.clock(),
-            markets=markets,
-        )
-        return len(labels)
+        with KalshiPublicTransport(
+            session=services.kalshi_session, clock=services.clock,
+        ) as kalshi, JsonlStore(approved.state_root) as store:
+            runtime = _runtime(
+                store=store, binding=binding, prematch=prematch, adaptive=adaptive,
+                trade=trade, latency_ms=latency_ms, max_staleness_ms=max_staleness_ms,
+                services=services,
+            )
+            runtime.start(match)
+            current_books = _book_pair(kalshi, binding)
+            current_markets = _market_pair(kalshi, binding)
+            books, markets = _stored_horizon_evidence(
+                runtime, store, books=current_books, markets=current_markets,
+            )
+            labels = runtime.label_horizons(
+                books=books,
+                as_of=services.clock(),
+                markets=markets,
+            )
+            return len(labels)
 
 
 def reconcile_settlement(
@@ -551,45 +629,46 @@ def reconcile_settlement(
         raise ValueError("settlement_config_invalid")
     from .match_setup import load_approved_workspace
 
-    approved = load_approved_workspace(workspace)
-    binding, prematch = approved.binding, approved.prematch
-    adaptive, trade = approved.adaptive, approved.trade_value
-    quota_root = _quota_ledger_root(services, workspace_root=approved.root)
-    with LiveTennisTransport(
-        session=services.live_session,
-        ledger_root=quota_root,
-        clock=services.clock,
-    ) as live, KalshiPublicTransport(
-        session=services.kalshi_session, clock=services.clock,
-    ) as kalshi, JsonlStore(approved.state_root) as store:
-        terminal_payload = live.get_match(binding.match_id)  # type: ignore[attr-defined]
-        match = normalize_match(terminal_payload)
-        if match is None or match.status != "completed":
-            raise ValueError("provider_match_not_terminal")
-        runtime = _runtime(
-            store=store, binding=binding, prematch=prematch, adaptive=adaptive,
-            trade=trade, latency_ms=latency_ms, max_staleness_ms=max_staleness_ms,
-            services=services,
-        )
-        runtime.start(match)
-        received_at = services.clock()
-        # Provider completion is the first durable boundary.  Market transport
-        # may fail or remain disputed without permitting later paper decisions.
-        runtime.reconcile_settlement(
-            markets=(),
-            terminal_payload=terminal_payload,
-            terminal_received_at=received_at,
-        )
-        markets = (
-            kalshi.get_market(binding.player_a_ticker),  # type: ignore[attr-defined]
-            kalshi.get_market(binding.player_b_ticker),  # type: ignore[attr-defined]
-        )
-        labels = runtime.reconcile_settlement(
-            markets=markets,
-            terminal_payload=terminal_payload,
-            terminal_received_at=services.clock(),
-        )
-        return len(labels)
+    with _workspace_lock(workspace):
+        approved = load_approved_workspace(workspace)
+        binding, prematch = approved.binding, approved.prematch
+        adaptive, trade = approved.adaptive, approved.trade_value
+        quota_root = _quota_ledger_root(services, workspace_root=approved.root)
+        with LiveTennisTransport(
+            session=services.live_session,
+            ledger_root=quota_root,
+            clock=services.clock,
+        ) as live, KalshiPublicTransport(
+            session=services.kalshi_session, clock=services.clock,
+        ) as kalshi, JsonlStore(approved.state_root) as store:
+            terminal_payload = live.get_match(binding.match_id)  # type: ignore[attr-defined]
+            match = normalize_match(terminal_payload)
+            if match is None or match.status != "completed":
+                raise ValueError("provider_match_not_terminal")
+            runtime = _runtime(
+                store=store, binding=binding, prematch=prematch, adaptive=adaptive,
+                trade=trade, latency_ms=latency_ms, max_staleness_ms=max_staleness_ms,
+                services=services,
+            )
+            runtime.start(match)
+            received_at = services.clock()
+            # Provider completion is the first durable boundary.  Market transport
+            # may fail or remain disputed without permitting later paper decisions.
+            runtime.reconcile_settlement(
+                markets=(),
+                terminal_payload=terminal_payload,
+                terminal_received_at=received_at,
+            )
+            markets = (
+                kalshi.get_market(binding.player_a_ticker),  # type: ignore[attr-defined]
+                kalshi.get_market(binding.player_b_ticker),  # type: ignore[attr-defined]
+            )
+            labels = runtime.reconcile_settlement(
+                markets=markets,
+                terminal_payload=terminal_payload,
+                terminal_received_at=services.clock(),
+            )
+            return len(labels)
 
 
 def train_bundle(

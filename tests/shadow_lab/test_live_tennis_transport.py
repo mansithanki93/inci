@@ -235,8 +235,8 @@ class LiveTennisTransportTests(unittest.TestCase):
             self.assertEqual(reopened.quota_used(), 1)
             reopened.close()
 
-    def test_default_budget_stops_the_91st_attempt(self) -> None:
-        """A default above 90 would consume the 10-request operational reserve."""
+    def test_default_hard_limit_stops_the_101st_attempt_before_dispatch(self) -> None:
+        """The provider transport owns the 100-call hard stop, including recovery calls."""
         with tempfile.TemporaryDirectory() as directory:
             session = FakeSession()
             client = self.make_transport(Path(directory), session, FakeClock())
@@ -244,9 +244,38 @@ class LiveTennisTransportTests(unittest.TestCase):
                 client.get_score("match-7")
             with self.assertRaises(LiveTennisQuotaExceeded):
                 client.get_score("match-7")
-            self.assertEqual(client.quota_used(), 90)
-            self.assertEqual(len(session.calls), 90)
+            self.assertEqual(DEFAULT_DAILY_BUDGET, 100)
+            self.assertEqual(client.quota_used(), 100)
+            self.assertEqual(len(session.calls), 100)
             client.close()
+
+    def test_collection_cap_leaves_calls_91_through_100_for_recovery(self) -> None:
+        """A collection client cannot consume the reserve, while the shared hard-limit client can."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            collection_session = FakeSession()
+            collection = self.make_transport(
+                root, collection_session, FakeClock(), daily_budget=90,
+            )
+            for _ in range(90):
+                collection.get_score("match-7")
+            with self.assertRaises(LiveTennisQuotaExceeded):
+                collection.get_score("match-7")
+            self.assertEqual(len(collection_session.calls), 90)
+
+            recovery_session = FakeSession()
+            recovery = self.make_transport(root, recovery_session, FakeClock())
+            for _ in range(10):
+                recovery.get_match("match-7")
+            with self.assertRaises(LiveTennisQuotaExceeded):
+                recovery.get_match("match-7")
+            self.assertEqual(recovery.quota_used(), 100)
+            self.assertEqual(len(recovery_session.calls), 10)
+            for path in root.rglob("*"):
+                if path.is_file():
+                    persisted = path.read_text(encoding="ascii")
+                    self.assertNotIn(KEY, persisted)
+                    self.assertNotIn("Authorization", persisted)
 
     def test_utc_rollover_resets_only_the_current_days_budget(self) -> None:
         """Using local calendar days could reject valid UTC-day collection or overrun a provider day."""
@@ -316,6 +345,33 @@ class LiveTennisTransportTests(unittest.TestCase):
             with self.assertRaises(LiveTennisQuotaExceeded):
                 reopened.get_match("match-7")
             reopened.close()
+
+    def test_concurrent_first_use_initializes_the_shared_ledger_under_lock(self) -> None:
+        """Two first-use processes must not race quota directories or crash-tail loading."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "missing-ledger"
+            gate = threading.Barrier(2)
+            clients: list[LiveTennisTransport] = []
+            failures: list[Exception] = []
+
+            def construct() -> None:
+                try:
+                    gate.wait()
+                    clients.append(LiveTennisTransport(
+                        session=FakeSession(), ledger_root=root,
+                        clock=FakeClock(), daily_budget=1, api_key=KEY,
+                    ))
+                except Exception as error:  # noqa: BLE001 - public constructor result
+                    failures.append(error)
+
+            threads = [threading.Thread(target=construct) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.addCleanup(lambda: [client.close() for client in clients])
+            self.assertEqual(failures, [])
+            self.assertEqual(len(clients), 2)
 
     def test_api_key_comes_from_supported_environment_names(self) -> None:
         """Ignoring the documented environment names would silently disable authenticated collection."""

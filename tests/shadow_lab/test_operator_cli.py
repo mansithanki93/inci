@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import fcntl
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -118,6 +120,19 @@ class _Time:
         self.elapsed += seconds
 
 
+class _TimedRouteSession(_RouteSession):
+    def __init__(self, payloads: list[object], timer: _Time, latency: float) -> None:
+        super().__init__(payloads)
+        self.timer = timer
+        self.latency = latency
+        self.starts: list[float] = []
+
+    def get(self, url: str, **kwargs):
+        self.starts.append(self.timer.elapsed)
+        self.timer.elapsed += self.latency
+        return super().get(url, **kwargs)
+
+
 class _StepClock:
     def __init__(self, value: datetime) -> None:
         self.value = value
@@ -163,6 +178,7 @@ def _prepared_workspace(root: Path) -> tuple[object, _RouteSession, _RouteSessio
         live_session=live,
         kalshi_session=kalshi,
         clock=_StepClock(START - timedelta(days=1)),
+        quota_root=root.parent / "provider-quota",
     )
     with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
         code = main([
@@ -226,7 +242,7 @@ def _collect_fixture(root: Path, timer: _Time) -> tuple[Path, Path]:
     with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
         main([
             "collect", "--workspace", str(workspace), "--poll-count", "2",
-            "--latency-ms", "1000",
+            "--latency-ms", "1000", "--post-roll-seconds", "0",
         ], stdout=StringIO(), services=services)
     return approved.state_root, workspace  # type: ignore[attr-defined]
 
@@ -480,6 +496,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                 live_session=live,
                 kalshi_session=kalshi,
                 clock=_StepClock(START - timedelta(days=1)),
+                quota_root=workspace.parent / "provider-quota",
             )
             output = StringIO()
             with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
@@ -503,6 +520,18 @@ class RealOperatorCommandTests(unittest.TestCase):
                 ],
             )
             self.assertEqual({entry.name for entry in workspace.iterdir()}, {"proposal.json"})
+            from inci_shadow_lab.store import JsonlStore
+
+            quota_root = workspace.parent / "provider-quota"
+            with JsonlStore(quota_root) as quota:
+                self.assertEqual(
+                    len(tuple(quota.records("raw_live_tennis_quota_attempts"))), 1,
+                )
+            for path in quota_root.rglob("*"):
+                if path.is_file():
+                    self.assertNotIn(
+                        "test-provider-key", path.read_text(encoding="ascii"),
+                    )
             self.assertIn(proposal.proposal_digest, output.getvalue())
 
     def test_approve_match_publishes_an_existing_proposal_without_provider_or_market_calls(self) -> None:
@@ -627,6 +656,36 @@ class RealOperatorCommandTests(unittest.TestCase):
                 self.assertFalse(quota_root.exists())
                 self.assertEqual((live.urls, kalshi.urls), ([], []))
 
+    def test_second_workspace_mutator_fails_nonblocking_with_workspace_busy(self) -> None:
+        """A competing process must never reach the workspace journal or provider boundary."""
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            _approved_workspace(workspace)
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            lock_path = workspace.parent / f".{workspace.name}.operator.lock"
+            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(RuntimeError, "workspace_busy"):
+                    collect(
+                        workspace=workspace,
+                        poll_count=1,
+                        latency_ms=0,
+                        max_staleness_ms=5_000,
+                        services=OperatorServices(
+                            live_session=live,
+                            kalshi_session=kalshi,
+                            quota_root=Path(directory) / "quota",
+                        ),
+                        post_roll_seconds=0,
+                    )
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                os.close(descriptor)
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+
     def test_two_approved_workspaces_share_one_safe_provider_quota_root(self) -> None:
         """Provider budget state is global and cannot be inferred from either match workspace."""
         from inci_shadow_lab.operator import OperatorServices, collect
@@ -668,6 +727,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                             monotonic=timer.monotonic,
                             sleep=timer.sleep,
                         ),
+                        post_roll_seconds=0,
                     )
             quota_root = provider_base / "live-tennis-quota"
             resolved_quota = quota_root.resolve()
@@ -713,6 +773,7 @@ class RealOperatorCommandTests(unittest.TestCase):
             }, clear=True):
                 self.assertEqual(main([
                     "collect", "--workspace", str(workspace), "--poll-count", "1",
+                    "--post-roll-seconds", "0",
                 ], stdout=StringIO(), services=services), 0)
             self.assertEqual(len(live.urls), 2)
             self.assertEqual(len(kalshi.urls), 4)
@@ -764,7 +825,7 @@ class RealOperatorCommandTests(unittest.TestCase):
             }, clear=True):
                 self.assertEqual(main([
                     "collect", "--workspace", str(workspace), "--poll-count", "2",
-                    "--latency-ms", "1000",
+                    "--latency-ms", "1000", "--post-roll-seconds", "0",
                 ], stdout=StringIO(), services=collection), 0)
 
             approved = load_approved_workspace(workspace)
@@ -845,6 +906,61 @@ class RealOperatorCommandTests(unittest.TestCase):
                     ))
             self.assertEqual((live.urls, kalshi.urls), ([], []))
             self.assertEqual(load_approved_workspace(workspace).root, workspace)
+
+    def test_workspace_api_rejects_symlinked_quota_root_before_network(self) -> None:
+        """A quota symlink must not redirect the provider ledger into foreign state."""
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            _approved_workspace(workspace)
+            target = root / "foreign-state"
+            target.mkdir()
+            quota_link = root / "quota-link"
+            quota_link.symlink_to(target, target_is_directory=True)
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            with self.assertRaisesRegex(ValueError, "quota_root_symlink_invalid"):
+                collect(
+                    workspace=workspace,
+                    poll_count=1,
+                    latency_ms=0,
+                    max_staleness_ms=5_000,
+                    services=OperatorServices(
+                        live_session=live,
+                        kalshi_session=kalshi,
+                        quota_root=quota_link,
+                    ),
+                    post_roll_seconds=0,
+                )
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+
+    def test_workspace_api_rejects_foreign_quota_layout_before_network(self) -> None:
+        """An existing general directory cannot be adopted as provider accounting state."""
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            _approved_workspace(workspace)
+            quota_root = root / "foreign-layout"
+            quota_root.mkdir()
+            (quota_root / "unrelated.txt").write_text("foreign", encoding="ascii")
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            with self.assertRaisesRegex(ValueError, "quota_root_layout_invalid"):
+                collect(
+                    workspace=workspace,
+                    poll_count=1,
+                    latency_ms=0,
+                    max_staleness_ms=5_000,
+                    services=OperatorServices(
+                        live_session=live,
+                        kalshi_session=kalshi,
+                        quota_root=quota_root,
+                    ),
+                    post_roll_seconds=0,
+                )
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
 
     def test_environment_state_root_cannot_be_the_workspace_or_generation(self) -> None:
         """The provider-state base itself must stay outside the approved boundary."""
@@ -928,6 +1044,7 @@ class RealOperatorCommandTests(unittest.TestCase):
     def test_free_plan_collection_reserves_ten_of_one_hundred_daily_calls(self) -> None:
         """Metadata plus score polls must fit the current FREE provider allowance."""
         from inci_shadow_lab.live_tennis_transport import (
+            COLLECTION_DAILY_ALLOWANCE,
             DEFAULT_DAILY_BUDGET,
             FREE_DAILY_LIMIT,
             FREE_DAILY_RESERVE,
@@ -936,7 +1053,8 @@ class RealOperatorCommandTests(unittest.TestCase):
 
         self.assertEqual(FREE_DAILY_LIMIT, 100)
         self.assertEqual(FREE_DAILY_RESERVE, 10)
-        self.assertEqual(DEFAULT_DAILY_BUDGET, 90)
+        self.assertEqual(COLLECTION_DAILY_ALLOWANCE, 90)
+        self.assertEqual(DEFAULT_DAILY_BUDGET, 100)
         with self.assertRaisesRegex(ValueError, "collect_config_invalid"):
             collect(
                 workspace=Path("unused"),
@@ -945,6 +1063,79 @@ class RealOperatorCommandTests(unittest.TestCase):
                 max_staleness_ms=1,
                 services=OperatorServices(),
             )
+
+    def test_operator_collection_stops_at_90_but_settlement_uses_call_91(self) -> None:
+        """The reserve is inaccessible to collect and remains available to terminal recovery."""
+        from inci_shadow_lab.live_tennis_transport import (
+            LiveTennisQuotaExceeded,
+            LiveTennisTransport,
+        )
+        from inci_shadow_lab.operator import OperatorServices, collect, reconcile_settlement
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            _approved_workspace(workspace)
+            quota_root = root / "quota"
+            timer = _Time()
+            with LiveTennisTransport(
+                session=_RouteSession([match_payload()] * 90),
+                ledger_root=quota_root,
+                api_key="test-provider-key",
+                clock=timer.clock,
+            ) as transport:
+                for _ in range(90):
+                    transport.get_match("match-1")
+
+            blocked_live, blocked_kalshi = _RouteSession([]), _RouteSession([])
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                with self.assertRaisesRegex(
+                    LiveTennisQuotaExceeded, "live_tennis_quota_exhausted",
+                ):
+                    collect(
+                        workspace=workspace,
+                        poll_count=1,
+                        latency_ms=0,
+                        max_staleness_ms=5_000,
+                        services=OperatorServices(
+                            live_session=blocked_live,
+                            kalshi_session=blocked_kalshi,
+                            clock=timer.clock,
+                            monotonic=timer.monotonic,
+                            sleep=timer.sleep,
+                            quota_root=quota_root,
+                        ),
+                        post_roll_seconds=0,
+                    )
+            self.assertEqual((blocked_live.urls, blocked_kalshi.urls), ([], []))
+
+            timer.elapsed = 31.0
+            settlement_live = _RouteSession([_completed_payload()])
+            settlement_kalshi = _RouteSession([
+                _market_payload("A-YES", result="yes", value="1.0000"),
+                _market_payload("B-YES", result="no", value="0.0000"),
+            ])
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
+                reconcile_settlement(
+                    workspace=workspace,
+                    latency_ms=0,
+                    max_staleness_ms=5_000,
+                    services=OperatorServices(
+                        live_session=settlement_live,
+                        kalshi_session=settlement_kalshi,
+                        clock=timer.clock,
+                        monotonic=timer.monotonic,
+                        sleep=timer.sleep,
+                        quota_root=quota_root,
+                    ),
+                )
+            self.assertEqual(len(settlement_live.urls), 1)
+            self.assertEqual(len(settlement_kalshi.urls), 2)
+            with LiveTennisTransport(
+                session=_RouteSession([]), ledger_root=quota_root,
+                api_key="test-provider-key", clock=timer.clock,
+            ) as transport:
+                self.assertEqual(transport.quota_used(), 91)
 
     def test_validate_binding_uses_strict_local_json_without_network(self) -> None:
         """Validation must check the reviewed digest and exact provider identity locally."""
@@ -1056,6 +1247,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                 code = main([
                     "collect", "--workspace", str(workspace),
                     "--poll-count", "2", "--latency-ms", "1000",
+                    "--post-roll-seconds", "0",
                 ], stdout=output, services=services)
             self.assertEqual(code, 0)
             self.assertEqual(timer.sleeps, [30.0, 1.0])
@@ -1107,8 +1299,8 @@ class RealOperatorCommandTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "operator_json_digest_invalid"):
                     main(argv, stdout=StringIO(), services=services)
 
-    def test_collect_captures_and_finalizes_horizons_without_manual_five_second_job(self) -> None:
-        """Thirty-second collection must retain target books until labels become due."""
+    def test_default_post_roll_captures_exact_public_evidence_without_new_decisions(self) -> None:
+        """The last decision receives +30 through +300 evidence without another score request."""
         from inci_shadow_lab.operator import OperatorServices
         from inci_shadow_lab.store import JsonlStore
 
@@ -1118,15 +1310,10 @@ class RealOperatorCommandTests(unittest.TestCase):
             "is_tiebreak": False,
         }
         second = {**first, "timestamp": "2026-08-07T12:00:30Z", "points": ["15", "0"]}
-        later = [
-            {
-                **second,
-                "timestamp": (START + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z"),
-            }
-            for seconds in range(60, 361, 30)
-        ]
         evidence: list[object] = []
-        for index in range(13):
+        # Two live-score captures and ten post-roll captures.  The second live
+        # transition also opens one delayed public execution-book pair.
+        for index in range(12):
             evidence.extend((
                 _book_payload(), _book_payload(),
                 _active_market_payload("A-YES"), _active_market_payload("B-YES"),
@@ -1138,22 +1325,85 @@ class RealOperatorCommandTests(unittest.TestCase):
             workspace = root / "workspace"
             approved = _approved_workspace(workspace)
             timer = _Time()
+            live = _TimedRouteSession(
+                [match_payload(), first, second], timer, 0.25,
+            )
+            kalshi = _TimedRouteSession(evidence, timer, 0.25)
             services = OperatorServices(
-                live_session=_RouteSession([match_payload(), first, second, *later]),
-                kalshi_session=_RouteSession(evidence),
+                live_session=live,
+                kalshi_session=kalshi,
                 clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
             )
             state = approved.state_root  # type: ignore[attr-defined]
             with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
                 self.assertEqual(main([
-                    "collect", "--workspace", str(workspace), "--poll-count", "13",
+                    "collect", "--workspace", str(workspace), "--poll-count", "2",
                     "--latency-ms", "1000",
                 ], stdout=StringIO(), services=services), 0)
             with JsonlStore(state) as store:
                 labels = tuple(store.records("derived_horizon_labels"))
+                actions = tuple(store.records("derived_actions"))
+                decisions = tuple(store.records("derived_decision_contexts"))
+                books = tuple(store.records("raw_market_books"))
+                markets = tuple(store.records("raw_kalshi_markets"))
+            self.assertEqual(len(live.urls), 3)
+            self.assertEqual(len(kalshi.urls), 50)
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(len(actions), 3)
             self.assertEqual(len(labels), 9)
             self.assertEqual({row["horizon_seconds"] for row in labels}, {30, 60, 300})
             self.assertEqual({row["status"] for row in labels}, {"available"})
+            decided_at = datetime.fromisoformat(actions[0]["decided_at"].replace("Z", "+00:00"))
+            exact_deadlines = {
+                decided_at + timedelta(seconds=seconds)
+                for seconds in range(30, 301, 30)
+            }
+            book_times = {
+                datetime.fromisoformat(row["captured_at"].replace("Z", "+00:00"))
+                for row in books
+            }
+            market_times = {
+                datetime.fromisoformat(row["captured_at"].replace("Z", "+00:00"))
+                for row in markets
+            }
+            for deadline in exact_deadlines:
+                self.assertTrue(any(
+                    deadline <= captured <= deadline + timedelta(seconds=5)
+                    for captured in book_times
+                ))
+                self.assertTrue(any(
+                    deadline <= captured <= deadline + timedelta(seconds=5)
+                    for captured in market_times
+                ))
+            decided_elapsed = (
+                decided_at - (START + timedelta(seconds=60))
+            ).total_seconds()
+            self.assertEqual(
+                kalshi.starts[10::4],
+                [decided_elapsed + seconds for seconds in range(30, 301, 30)],
+            )
+            self.assertEqual(timer.sleeps[-1], 5.0)
+
+    def test_collect_rejects_invalid_post_roll_intervals_before_workspace_or_network(self) -> None:
+        """Fractional, negative, boolean, and off-cadence windows fail closed."""
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        live, kalshi = _RouteSession([]), _RouteSession([])
+        for invalid in (-30, 1, 31, True, 300.0):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                ValueError, "collect_config_invalid",
+            ):
+                collect(
+                    workspace=Path("unused"),
+                    poll_count=1,
+                    latency_ms=0,
+                    max_staleness_ms=5_000,
+                    services=OperatorServices(
+                        live_session=live, kalshi_session=kalshi,
+                    ),
+                    post_roll_seconds=invalid,  # type: ignore[arg-type]
+                )
+        self.assertEqual((live.urls, kalshi.urls), ([], []))
 
     def test_collect_persists_timestamp_null_as_nonactionable_gap_and_continues(self) -> None:
         """A documented null provider clock must not invent a point or stop later polls."""
@@ -1189,7 +1439,7 @@ class RealOperatorCommandTests(unittest.TestCase):
             with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
                 self.assertEqual(main([
                     "collect", "--workspace", str(workspace), "--poll-count", "3",
-                    "--latency-ms", "1000",
+                    "--latency-ms", "1000", "--post-roll-seconds", "0",
                 ], stdout=StringIO(), services=services), 0)
             with JsonlStore(state) as store:
                 gaps = tuple(store.records("raw_score_gaps"))
@@ -1206,6 +1456,7 @@ class RealOperatorCommandTests(unittest.TestCase):
 
         args = _parser().parse_args(["collect", "--workspace", "unused"])
         self.assertEqual(args.poll_count, 89)
+        self.assertEqual(args.post_roll_seconds, 300)
 
     def test_label_horizons_fetches_public_books_and_persists_due_labels(self) -> None:
         """A target-time book remains usable when finalization happens after its 5s window."""

@@ -24,7 +24,8 @@ REQUEST_TIMEOUT_S = 10.0
 MAX_RESPONSE_BYTES = 1_000_000
 FREE_DAILY_LIMIT = 100
 FREE_DAILY_RESERVE = 10
-DEFAULT_DAILY_BUDGET = FREE_DAILY_LIMIT - FREE_DAILY_RESERVE
+COLLECTION_DAILY_ALLOWANCE = FREE_DAILY_LIMIT - FREE_DAILY_RESERVE
+DEFAULT_DAILY_BUDGET = FREE_DAILY_LIMIT
 _QUOTA_STREAM = "raw_live_tennis_quota_attempts"
 _UTC = timezone.utc
 _PRIMARY_API_KEY_ENV = "LIVETENNISAPI_KEY"
@@ -175,7 +176,7 @@ class LiveTennisTransport:
             if api_key is not None
             else live_tennis_api_key_from_environment()
         )
-        if type(daily_budget) is not int or isinstance(daily_budget, bool) or not 1 <= daily_budget <= DEFAULT_DAILY_BUDGET:
+        if type(daily_budget) is not int or not 1 <= daily_budget <= FREE_DAILY_LIMIT:
             raise ValueError("live_tennis_daily_budget_invalid")
         self._api_key = resolved_key
         self._clock = clock
@@ -192,9 +193,10 @@ class LiveTennisTransport:
             self._session = session
             self._owns_session = False
         self._ledger_root = Path(ledger_root)
-        with JsonlStore(self._ledger_root):
-            pass
+        self._ledger_root.mkdir(parents=True, exist_ok=True)
         self._lock_path = self._ledger_root / ".live_tennis_quota.lock"
+        with self._locked_ledger():
+            pass
 
     def close(self) -> None:
         """Close only an internally-created HTTP session."""
