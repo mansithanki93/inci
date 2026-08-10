@@ -159,9 +159,17 @@ def _validate_runtime_bundle(
         raise ValueError("runtime_prematch_scope_invalid") from error
 
 
-def _quota_ledger_root(store_root: Path, services: OperatorServices) -> Path:
-    """Keep provider quota state outside a caller's durable match state by default."""
-    return services.quota_root if services.quota_root is not None else store_root.parent / "quota"
+def _quota_ledger_root(services: OperatorServices) -> Path:
+    """Resolve the one provider-wide ledger without consulting match-local paths."""
+    if services.quota_root is not None:
+        return services.quota_root
+    configured_root = os.environ.get("INCI_SHADOW_STATE_ROOT")
+    state_root = (
+        Path(configured_root).expanduser()
+        if configured_root
+        else Path.home() / ".local" / "state" / "inci-shadow"
+    )
+    return state_root / "live-tennis-quota"
 
 
 _QUOTA_LAYOUT_ENTRIES = frozenset({"raw", "derived", ".live_tennis_quota.lock"})
@@ -507,7 +515,7 @@ def collect(
         training_result_path=training_result_path,
     )
     quota_root = validate_quota_root(
-        _quota_ledger_root(store_root, services),
+        _quota_ledger_root(services),
         store_root=store_root,
         binding_path=binding_path,
         prematch_path=prematch_path,
@@ -653,7 +661,7 @@ def reconcile_settlement(
         training_result_path=training_result_path,
     )
     quota_root = validate_quota_root(
-        _quota_ledger_root(store_root, services),
+        _quota_ledger_root(services),
         store_root=store_root,
         binding_path=binding_path,
         prematch_path=prematch_path,

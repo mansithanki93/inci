@@ -455,6 +455,18 @@ class StrictOperatorJsonTests(unittest.TestCase):
 
 
 class RealOperatorCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._shadow_state_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._shadow_state_directory.cleanup)
+        self._shadow_state_root = Path(self._shadow_state_directory.name)
+        state_environment = patch.dict(
+            "os.environ",
+            {"INCI_SHADOW_STATE_ROOT": str(self._shadow_state_root)},
+            clear=False,
+        )
+        state_environment.start()
+        self.addCleanup(state_environment.stop)
+
     def test_prepare_match_fetches_one_exact_provider_match_and_two_public_markets_then_writes_only_proposal(self) -> None:
         """A setup command must not publish approval/runtime state before human review."""
         from inci_shadow_lab.operator import OperatorServices
@@ -602,7 +614,10 @@ class RealOperatorCommandTests(unittest.TestCase):
                 live_session=live, kalshi_session=kalshi,
                 clock=_Time().clock,
             )
-            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+            with patch.dict("os.environ", {
+                "LIVETENNISAPI_KEY": "test-provider-key",
+                "INCI_SHADOW_STATE_ROOT": str(self._shadow_state_root),
+            }, clear=True):
                 self.assertEqual(main([
                     "collect", "--workspace", str(workspace), "--poll-count", "1",
                 ], stdout=StringIO(), services=services), 0)
@@ -618,7 +633,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                     live_session=_RouteSession([]), kalshi_session=_RouteSession([]),
                 ))
 
-    def test_workspace_collection_keeps_approved_generation_canonical_and_uses_a_sibling_quota_ledger(self) -> None:
+    def test_workspace_collection_keeps_approved_generation_canonical_and_uses_global_quota_ledger(self) -> None:
         """Quota accounting inside an approval generation would make its own manifest unloadable."""
         from inci_shadow_lab.match_setup import load_approved_workspace
         from inci_shadow_lab.operator import OperatorServices
@@ -650,7 +665,10 @@ class RealOperatorCommandTests(unittest.TestCase):
                 ]),
                 clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
             )
-            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+            with patch.dict("os.environ", {
+                "LIVETENNISAPI_KEY": "test-provider-key",
+                "INCI_SHADOW_STATE_ROOT": str(self._shadow_state_root),
+            }, clear=True):
                 self.assertEqual(main([
                     "collect", "--workspace", str(workspace), "--poll-count", "2",
                     "--latency-ms", "1000",
@@ -659,9 +677,13 @@ class RealOperatorCommandTests(unittest.TestCase):
             approved = load_approved_workspace(workspace)
             self.assertFalse((approved.generation_root / "quota").exists())
             self.assertFalse((approved.state_root / "quota").exists())
-            self.assertTrue((workspace.parent / ".inci-shadow-live-tennis-quota").is_dir())
+            self.assertFalse((workspace.parent / ".inci-shadow-live-tennis-quota").exists())
+            self.assertTrue((self._shadow_state_root / "live-tennis-quota").is_dir())
             doctor = StringIO()
-            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+            with patch.dict("os.environ", {
+                "LIVETENNISAPI_KEY": "test-provider-key",
+                "INCI_SHADOW_STATE_ROOT": str(self._shadow_state_root),
+            }, clear=True):
                 self.assertEqual(main(["doctor", "--workspace", str(workspace)], stdout=doctor), 0)
             self.assertIn("workspace=approved", doctor.getvalue())
 
@@ -684,19 +706,22 @@ class RealOperatorCommandTests(unittest.TestCase):
                 ]),
                 clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
             )
-            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+            with patch.dict("os.environ", {
+                "LIVETENNISAPI_KEY": "test-provider-key",
+                "INCI_SHADOW_STATE_ROOT": str(self._shadow_state_root),
+            }, clear=True):
                 self.assertEqual(main([
                     "reconcile-settlement", "--workspace", str(workspace), "--latency-ms", "1000",
                 ], stdout=StringIO(), services=settlement), 0)
             self.assertEqual(load_approved_workspace(workspace).root, workspace)
 
-    def test_workspace_quota_name_collision_is_rejected_before_network_and_keeps_it_canonical(self) -> None:
-        """The default sibling ledger must not become the workspace just because of its name."""
+    def test_workspace_quota_overlap_is_rejected_before_network_and_keeps_it_canonical(self) -> None:
+        """An explicitly injected ledger must remain disjoint from the workspace."""
         from inci_shadow_lab.match_setup import load_approved_workspace
         from inci_shadow_lab.operator import OperatorServices
 
         with tempfile.TemporaryDirectory() as directory:
-            workspace = Path(directory) / ".inci-shadow-live-tennis-quota"
+            workspace = Path(directory) / "workspace"
             _approved_workspace(workspace)
             live, kalshi = _RouteSession([]), _RouteSession([])
             with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
@@ -704,18 +729,18 @@ class RealOperatorCommandTests(unittest.TestCase):
                     main([
                         "collect", "--workspace", str(workspace), "--poll-count", "1",
                     ], stdout=StringIO(), services=OperatorServices(
-                        live_session=live, kalshi_session=kalshi,
+                        live_session=live, kalshi_session=kalshi, quota_root=workspace,
                     ))
             self.assertEqual((live.urls, kalshi.urls), ([], []))
             self.assertEqual(load_approved_workspace(workspace).root, workspace)
 
-    def test_workspace_quota_name_collision_dry_run_uses_the_real_preflight(self) -> None:
-        """Dry-run must reject the same unsafe workspace-derived ledger without provider I/O."""
+    def test_workspace_quota_overlap_dry_run_uses_the_real_preflight(self) -> None:
+        """Dry-run must reject the same unsafe injected ledger without provider I/O."""
         from inci_shadow_lab.match_setup import load_approved_workspace
         from inci_shadow_lab.operator import OperatorServices
 
         with tempfile.TemporaryDirectory() as directory:
-            workspace = Path(directory) / ".inci-shadow-live-tennis-quota"
+            workspace = Path(directory) / "workspace"
             _approved_workspace(workspace)
             live, kalshi = _RouteSession([]), _RouteSession([])
             with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
@@ -723,7 +748,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                     main([
                         "collect", "--workspace", str(workspace), "--dry-run",
                     ], stdout=StringIO(), services=OperatorServices(
-                        live_session=live, kalshi_session=kalshi,
+                        live_session=live, kalshi_session=kalshi, quota_root=workspace,
                     ))
             self.assertEqual((live.urls, kalshi.urls), ([], []))
             self.assertEqual(load_approved_workspace(workspace).root, workspace)
@@ -757,6 +782,57 @@ class RealOperatorCommandTests(unittest.TestCase):
                         ),
                     )
             self.assertEqual((live.urls, kalshi.urls), ([], []))
+            self.assertEqual(load_approved_workspace(workspace).root, workspace)
+
+    def test_direct_collect_uses_provider_wide_default_without_mutating_approved_generation(self) -> None:
+        """The default quota ledger must never be derived from approved match state."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            approved = _approved_workspace(workspace)
+            manifest = approved.manifest  # type: ignore[attr-defined]
+            generation_root = approved.generation_root  # type: ignore[attr-defined]
+            global_state_root = root / "global-state"
+
+            def generation_snapshot() -> tuple[tuple[str, bytes | None], ...]:
+                return tuple(sorted(
+                    (
+                        str(path.relative_to(generation_root)),
+                        None if path.is_dir() else path.read_bytes(),
+                    )
+                    for path in generation_root.rglob("*")
+                ))
+
+            before = generation_snapshot()
+            live, kalshi = _RouteSession([{}]), _RouteSession([])
+            with patch.dict("os.environ", {
+                "LIVETENNISAPI_KEY": "test-provider-key",
+                "INCI_SHADOW_STATE_ROOT": str(global_state_root),
+            }, clear=True):
+                with self.assertRaisesRegex(ValueError, "provider_match_not_eligible"):
+                    collect(
+                        store_root=approved.state_root,  # type: ignore[attr-defined]
+                        binding_path=generation_root / manifest.binding_path,
+                        prematch_path=generation_root / manifest.prematch_path,
+                        adaptive_path=generation_root / manifest.adaptive_path,
+                        trade_path=generation_root / manifest.trade_path,
+                        poll_count=1,
+                        latency_ms=500,
+                        max_staleness_ms=5_000,
+                        services=OperatorServices(
+                            live_session=live, kalshi_session=kalshi,
+                        ),
+                    )
+
+            self.assertEqual((len(live.urls), kalshi.urls), (1, []))
+            self.assertTrue((
+                global_state_root / "live-tennis-quota" / "raw"
+                / "raw_live_tennis_quota_attempts.jsonl"
+            ).is_file())
+            self.assertEqual(generation_snapshot(), before)
             self.assertEqual(load_approved_workspace(workspace).root, workspace)
 
     def test_direct_collect_accepts_an_empty_initialized_quota_ledger(self) -> None:
@@ -1095,7 +1171,9 @@ class RealOperatorCommandTests(unittest.TestCase):
                 "--binding", str(paths[0]), "--prematch-artifact", str(paths[1]),
                 "--adaptive-artifact", str(paths[2]), "--trade-artifact", str(paths[3]),
             ]
-            with patch.dict("os.environ", {}, clear=True):
+            with patch.dict("os.environ", {
+                "INCI_SHADOW_STATE_ROOT": str(self._shadow_state_root),
+            }, clear=True):
                 with self.assertRaisesRegex(ValueError, "live_tennis_api_key_missing"):
                     main(settlement_argv, stdout=StringIO(), services=services)
 
