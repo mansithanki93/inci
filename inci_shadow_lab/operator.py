@@ -357,12 +357,31 @@ def approve_match(
     proposal_digest: str,
     reviewed_by: str,
     reviewed_at: datetime,
+    prematch_path: Path | str | None = None,
+    training_result_path: Path | str | None = None,
 ):
     """Publish an already reviewed local proposal without opening a transport."""
     from .match_setup import approve_proposal
 
     with _workspace_lock(workspace):
-        return approve_proposal(workspace, proposal_digest, reviewed_by, reviewed_at)
+        if (prematch_path is None) != (training_result_path is None):
+            raise ValueError("approval_artifact_pair_required")
+        prematch = (
+            None if prematch_path is None
+            else load_prematch_artifact(prematch_path)
+        )
+        training_result = (
+            None if training_result_path is None
+            else load_training_result(training_result_path)
+        )
+        return approve_proposal(
+            workspace,
+            proposal_digest,
+            reviewed_by,
+            reviewed_at,
+            prematch_artifact=prematch,
+            training_result=training_result,
+        )
 
 
 def doctor_status(*, workspace: Path | str | None) -> str:

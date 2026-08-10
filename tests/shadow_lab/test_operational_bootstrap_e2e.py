@@ -24,6 +24,7 @@ from tests.shadow_lab.test_operator_cli import (
     _book_payload,
     _completed_payload,
     _market_payload,
+    _trained_approval_files,
     match_payload,
 )
 
@@ -149,14 +150,27 @@ class OperationalBootstrapEndToEndTests(unittest.TestCase):
             self.assertEqual(proposal.claim_status, "NO_EDGE_CLAIM")
             self.assertEqual(proposal.mode, "paper")
 
+            prematch_path, result_path, prematch, result = _trained_approval_files(
+                root / "reviewed-model-sources",
+            )
             approve_output = StringIO()
             self.assertEqual(main([
                 "approve-match", "--workspace", str(workspace),
                 "--proposal-digest", proposal.proposal_digest,
                 "--reviewed-by", "e2e-operator",
                 "--reviewed-at", "2026-08-07T11:30:00Z",
+                "--prematch-artifact", str(prematch_path),
+                "--training-result", str(result_path),
             ], stdout=approve_output), 0)
             approved = load_approved_workspace(workspace)
+            self.assertEqual(approved.prematch, prematch)
+            self.assertEqual(approved.adaptive, result.artifacts.adaptive)  # type: ignore[attr-defined]
+            self.assertEqual(approved.trade_value, result.artifacts.trade_value)  # type: ignore[attr-defined]
+            prematch_path.unlink()
+            result_path.unlink()
+            reloaded = load_approved_workspace(workspace)
+            self.assertEqual(reloaded.manifest, approved.manifest)
+            self.assertEqual(reloaded.prematch, prematch)
 
             doctor_output = StringIO()
             with patch.dict("os.environ", {
@@ -263,6 +277,15 @@ class OperationalBootstrapEndToEndTests(unittest.TestCase):
                 self.assertEqual(
                     len(tuple(store.records("derived_decision_contexts"))), 1,
                 )
+                runtime_artifacts = {
+                    row["kind"]: row["artifact_digest"]
+                    for row in store.records("derived_artifacts")
+                }
+                self.assertEqual(runtime_artifacts, {
+                    "prematch": prematch.artifact_digest,  # type: ignore[attr-defined]
+                    "adaptive": result.artifacts.adaptive.artifact_digest,  # type: ignore[attr-defined]
+                    "trade_value": result.artifacts.trade_value.artifact_digest,  # type: ignore[attr-defined]
+                })
 
             kalshi_urls = [
                 url for session in all_kalshi_sessions for url in session.urls

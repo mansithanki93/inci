@@ -116,6 +116,23 @@ $PY -m inci_shadow_lab approve-match \
 Approval is local and atomic: it makes no provider or Kalshi request. An
 identical retry is idempotent; a conflicting retry fails closed.
 
+Omitting model paths creates the neutral bootstrap. To promote a frozen trained
+bundle for this future match, run the same approval with both reviewed paths:
+
+```bash
+$PY -m inci_shadow_lab approve-match \
+  --workspace "$WORKSPACE" \
+  --proposal-digest "$PROPOSAL_DIGEST" \
+  --reviewed-by "$REVIEWED_BY" \
+  --reviewed-at "$REVIEWED_AT" \
+  --prematch-artifact /absolute/path/to/prematch.json \
+  --training-result /absolute/path/to/training-result.json
+```
+
+The two flags are inseparable. Approval strictly reloads both files, checks
+their cutoffs and exact match scope, and copies their immutable artifacts into
+the workspace. `--dry-run` performs the same local validation without writing.
+
 ### 3. Check readiness
 
 `doctor` is local, makes no network request, and never prints the key:
@@ -131,7 +148,6 @@ also validates the exact runtime inputs without spending quota or writing state:
 ```bash
 $PY -m inci_shadow_lab collect \
   --workspace "$WORKSPACE" \
-  --poll-count 88 \
   --latency-ms 500 \
   --max-staleness-ms 5000 \
   --post-roll-seconds 300 \
@@ -145,7 +161,6 @@ Start collection only for the approved exact match:
 ```bash
 $PY -m inci_shadow_lab collect \
   --workspace "$WORKSPACE" \
-  --poll-count 88 \
   --latency-ms 500 \
   --max-staleness-ms 5000 \
   --post-roll-seconds 300
@@ -155,6 +170,10 @@ Score polls use fixed monotonic deadlines every 30 seconds. Only an adjacent leg
 score transition creates the simultaneous `BUY_A`, `BUY_B`, and `WAIT` paper
 actions. Duplicates, skipped points, corrections, and untrustworthy timestamps
 remain non-actionable evidence.
+
+Leaving `--poll-count` unset is the normal path: collection automatically uses
+the remaining same-day collection allowance after reserving its metadata call.
+Use an explicit lower count only for a deliberately shorter run.
 
 After the last score poll, the default 300-second post-roll makes no Live
 Tennis request and creates no action. It captures only public books and market
@@ -209,10 +228,12 @@ $PY -m inci_shadow_lab train-adaptive \
   --test-matches 10
 ```
 
-The default split is chronological and grouped by whole match. Parameters are
-frozen within each match and retrained only between completed matches. A
-training result cannot be injected into `collect`; activating trained models
-requires a future reviewed workspace-approval flow.
+The default split is chronological and grouped by whole match. Retrain only
+between completed matches. For each future match, prepare a new proposal and
+promote the prematch artifact plus coupled training result through the paired
+`approve-match` flags above. That approval freezes all three models for the
+entire match. A training result can never be injected into `collect`,
+`label-horizons`, or `reconcile-settlement`.
 
 Commit the future evaluation identities before their starts, then evaluate the
 frozen bundle once after every enrolled match is authoritative:
@@ -254,9 +275,9 @@ match-workspace/
         ├── binding.json
         ├── run-manifest.json
         ├── artifacts/
-        │   ├── bootstrap-prematch.json
-        │   ├── bootstrap-adaptive.json
-        │   └── bootstrap-trade.json
+        │   ├── prematch.json
+        │   ├── adaptive.json
+        │   └── trade.json
         └── state/
             ├── identity.json
             ├── raw/
@@ -277,13 +298,13 @@ ${INCI_SHADOW_STATE_ROOT:-~/.local/state/inci-shadow}/live-tennis-quota
 ```
 
 The FREE limit is 100 requests/day per UTC day. The collection cap is 90 requests,
-reserving calls 91–100 for terminal/recovery work. The canonical same-day flow
-spends one call preparing, one collection metadata call, and 88 score polls
-(about 44 minutes): exactly 90. If preparation happened on an earlier UTC day,
-the absolute collection maximum is 89 score polls, or 44.5 minutes. Any other
-same-day provider call requires lowering `--poll-count`; restarting a process
-does not reset quota. The quota directory must remain outside every match
-workspace.
+reserving calls 91–100 for terminal/recovery work. With
+`--poll-count` omitted, collection reads the shared ledger and uses the
+remaining allowance after its one metadata call: normally 88 score polls when
+same-day preparation used one call, or 89 when it did not. That upper bound is
+about 44.5 minutes. Any other same-day provider call reduces the automatic
+count. Restarting a process does not reset quota. The quota directory must
+remain outside every match workspace.
 
 ## Research limitations
 

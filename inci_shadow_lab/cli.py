@@ -90,6 +90,8 @@ def _parser() -> argparse.ArgumentParser:
             child.add_argument("--proposal-digest", dest="proposal_digest", required=True)
             child.add_argument("--reviewed-by", dest="reviewed_by", required=True)
             child.add_argument("--reviewed-at", dest="reviewed_at", required=True)
+            child.add_argument("--prematch-artifact", dest="prematch_artifact")
+            child.add_argument("--training-result", dest="training_result")
         elif command == "doctor":
             child.add_argument("--workspace")
     return parser
@@ -203,13 +205,30 @@ def _approve_match_command(args: argparse.Namespace) -> str:
     from .operator import approve_match
     from .operator_io import parse_utc
 
+    prematch_path, training_result_path = _approval_model_paths(args)
     manifest = approve_match(
         workspace=Path(_required(args, "workspace")),
         proposal_digest=_required(args, "proposal_digest"),
         reviewed_by=_required(args, "reviewed_by"),
         reviewed_at=parse_utc(_required(args, "reviewed_at"), "reviewed_at"),
+        prematch_path=prematch_path,
+        training_result_path=training_result_path,
     )
     return f"manifest_digest={manifest.manifest_digest}"
+
+
+def _approval_model_paths(
+    args: argparse.Namespace,
+) -> tuple[Path | None, Path | None]:
+    prematch = args.prematch_artifact
+    training_result = args.training_result
+    if (prematch is None) != (training_result is None):
+        raise ValueError("approval_artifact_pair_required")
+    if prematch is None:
+        return None, None
+    if type(prematch) is not str or not prematch or type(training_result) is not str or not training_result:
+        raise ValueError("approval_artifact_path_invalid")
+    return Path(prematch), Path(training_result)
 
 
 def _doctor_command(args: argparse.Namespace) -> str:
@@ -306,14 +325,36 @@ def _dry_run_command(
         live_tennis_api_key_from_environment()
         return "prepare identifiers and provider key valid; no network opened"
     if args.command == "approve-match":
-        from .operator_io import load_match_proposal, parse_utc
+        from .match_setup import _approval_artifacts
+        from .operator_io import (
+            load_match_proposal,
+            load_prematch_artifact,
+            load_training_result,
+            parse_utc,
+        )
 
         proposal = load_match_proposal(Path(_required(args, "workspace")) / "proposal.json")
         if proposal.proposal_digest != _required(args, "proposal_digest"):
             raise ValueError("proposal_digest_mismatch")
-        parse_utc(_required(args, "reviewed_at"), "reviewed_at")
-        _required(args, "reviewed_by")
-        return "proposal and approval inputs valid; no workspace write"
+        reviewed_at = parse_utc(_required(args, "reviewed_at"), "reviewed_at")
+        reviewed_by = _required(args, "reviewed_by")
+        if reviewed_at >= proposal.scheduled_at:
+            raise ValueError("approval_not_prestart")
+        prematch_path, training_result_path = _approval_model_paths(args)
+        prematch = (
+            None if prematch_path is None
+            else load_prematch_artifact(prematch_path)
+        )
+        training_result = (
+            None if training_result_path is None
+            else load_training_result(training_result_path)
+        )
+        _approval_artifacts(
+            proposal, reviewed_by, reviewed_at, prematch, training_result,
+        )
+        if prematch is None:
+            return "proposal and neutral approval inputs valid; no workspace write"
+        return "proposal approval inputs and trained artifacts valid; no workspace write"
     if args.command == "doctor":
         return _doctor_command(args)
     if args.command == "validate-binding":

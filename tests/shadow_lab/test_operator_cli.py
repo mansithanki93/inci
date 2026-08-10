@@ -206,6 +206,26 @@ def _approved_workspace(root: Path) -> object:
     return load_approved_workspace(root)
 
 
+def _trained_approval_files(
+    root: Path,
+) -> tuple[Path, Path, object, object]:
+    from inci_shadow_lab.operator_io import write_operator_json
+    from tests.shadow_lab.test_match_setup import trained_prematch, trained_result
+
+    root.mkdir(parents=True, exist_ok=True)
+    prematch = trained_prematch(
+        cutoff=START - timedelta(days=2),
+        player_a_id="a",
+        player_b_id="b",
+    )
+    result = trained_result()
+    prematch_path = root / "prematch.json"
+    result_path = root / "training-result.json"
+    write_operator_json(prematch_path, prematch)
+    write_operator_json(result_path, result)
+    return prematch_path, result_path, prematch, result
+
+
 def _book_payload() -> dict[str, object]:
     return {
         "orderbook_fp": {
@@ -553,6 +573,133 @@ class RealOperatorCommandTests(unittest.TestCase):
             self.assertEqual(approved.manifest.proposal_digest, proposal.proposal_digest)  # type: ignore[attr-defined]
             self.assertEqual((live.urls, kalshi.urls), before_calls)
             self.assertIn(approved.manifest.manifest_digest, output.getvalue())
+
+    def test_approve_match_promotes_one_strict_trained_pair_into_the_workspace(self) -> None:
+        """Ignoring either reviewed source would leave runtime pinned to the neutral bootstrap."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            proposal, live, kalshi = _prepared_workspace(workspace)
+            prematch_path, result_path, prematch, result = _trained_approval_files(
+                root / "reviewed-sources",
+            )
+            before_calls = (list(live.urls), list(kalshi.urls))
+
+            self.assertEqual(main([
+                "approve-match", "--workspace", str(workspace),
+                "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
+                "--reviewed-by", "operator",
+                "--reviewed-at", "2026-08-06T12:00:00Z",
+                "--prematch-artifact", str(prematch_path),
+                "--training-result", str(result_path),
+            ], stdout=StringIO()), 0)
+
+            approved = load_approved_workspace(workspace)
+            self.assertEqual(approved.prematch, prematch)
+            self.assertEqual(approved.adaptive, result.artifacts.adaptive)  # type: ignore[attr-defined]
+            self.assertEqual(approved.trade_value, result.artifacts.trade_value)  # type: ignore[attr-defined]
+            self.assertEqual(
+                (
+                    approved.manifest.prematch_path,
+                    approved.manifest.adaptive_path,
+                    approved.manifest.trade_path,
+                ),
+                ("artifacts/prematch.json", "artifacts/adaptive.json", "artifacts/trade.json"),
+            )
+            self.assertEqual((live.urls, kalshi.urls), before_calls)
+
+    def test_approve_match_pair_validation_and_dry_run_precede_workspace_writes(self) -> None:
+        """A partial, corrupt, or out-of-scope model pair must leave only the reviewed proposal."""
+        from inci_shadow_lab.operator import approve_match
+        from inci_shadow_lab.operator_io import write_operator_json
+        from tests.shadow_lab.test_match_setup import trained_prematch
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            proposal, _live, _kalshi = _prepared_workspace(workspace)
+            prematch_path, result_path, _prematch, _result = _trained_approval_files(
+                root / "reviewed-sources",
+            )
+            common = [
+                "approve-match", "--workspace", str(workspace),
+                "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
+                "--reviewed-by", "operator",
+                "--reviewed-at", "2026-08-06T12:00:00Z",
+            ]
+            proposal_bytes = (workspace / "proposal.json").read_bytes()
+
+            for name, lone_flag, lone_path in (
+                ("prematch only", "--prematch-artifact", prematch_path),
+                ("result only", "--training-result", result_path),
+            ):
+                with self.subTest(name=name), self.assertRaisesRegex(
+                    ValueError, "approval_artifact_pair_required",
+                ):
+                    main(common + [lone_flag, str(lone_path)], stdout=StringIO())
+                self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
+                self.assertEqual((workspace / "proposal.json").read_bytes(), proposal_bytes)
+
+            dry_output = StringIO()
+            self.assertEqual(main(common + [
+                "--prematch-artifact", str(prematch_path),
+                "--training-result", str(result_path),
+                "--dry-run",
+            ], stdout=dry_output), 0)
+            self.assertIn("approval inputs and trained artifacts valid", dry_output.getvalue())
+            self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
+
+            for reviewed_at in (
+                "2026-08-07T12:00:00Z",
+                "2026-08-07T12:00:01Z",
+            ):
+                with self.subTest(reviewed_at=reviewed_at), self.assertRaisesRegex(
+                    ValueError, "approval_not_prestart",
+                ):
+                    late = list(common)
+                    late[late.index("--reviewed-at") + 1] = reviewed_at
+                    main(late + [
+                        "--prematch-artifact", str(prematch_path),
+                        "--training-result", str(result_path),
+                        "--dry-run",
+                    ], stdout=StringIO())
+                self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
+
+            write_operator_json(
+                prematch_path,
+                trained_prematch(
+                    cutoff=START - timedelta(days=2),
+                    player_a_id="a",
+                    player_b_id="other-player",
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "workspace_artifact_scope_invalid"):
+                main(common + [
+                    "--prematch-artifact", str(prematch_path),
+                    "--training-result", str(result_path),
+                    "--dry-run",
+                ], stdout=StringIO())
+            self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
+
+            lock_path = workspace.parent / f".{workspace.name}.operator.lock"
+            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(RuntimeError, "workspace_busy"):
+                    approve_match(
+                        workspace=workspace,
+                        proposal_digest=proposal.proposal_digest,  # type: ignore[attr-defined]
+                        reviewed_by="operator",
+                        reviewed_at=START - timedelta(days=1),
+                        prematch_path=root / "missing-prematch.json",
+                        training_result_path=root / "missing-result.json",
+                    )
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                os.close(descriptor)
+            self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
 
     def test_doctor_is_local_and_redacts_the_configured_provider_key(self) -> None:
         """Diagnostic output must show readiness without opening transports or echoing credentials."""
