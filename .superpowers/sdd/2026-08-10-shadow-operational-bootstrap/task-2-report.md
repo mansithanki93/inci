@@ -91,3 +91,65 @@ Both exited 0 with no diagnostics.
 
 None for Task 2. Task 3 still needs to expose the local proposal/approval and
 workspace resolution contracts through the operator CLI.
+
+## Fix round 1 — reviewer findings
+
+### RED
+
+Before changing the original publication implementation, the focused approval
+suite failed with five assertions and one error. The failures proved that the
+old direct root-to-backup rename left an unsafe crash window, had no held
+per-workspace `fcntl` lock, accepted a foreign valid state tree, and accepted
+digest-valid but noncanonical proposal and manifest timestamp spellings. The
+expected generation-and-pointer layout was also absent.
+
+### GREEN
+
+- Replaced root replacement publication with immutable
+  `approvals/<manifest-digest>` generations and the sole atomic commit marker
+  `current-approval.json`. The workspace root is never renamed away. Each
+  generation is locally revalidated and fsynced before its pointer is written;
+  unpointed stage/generation directories are ignored, and an identical retry
+  can publish a completed orphan generation.
+- Added an exclusive, regular-file `fcntl` lock per workspace that covers the
+  current-state check, generation staging, validation, and pointer commit.
+  Conflicting approvals cannot both commit; an identical retry remains
+  idempotent.
+- Added a canonical immutable state identity sentinel bound to manifest,
+  proposal, binding, all artifacts, and state digest. State digest now includes
+  the immutable approval inputs but excludes append-only runtime JSONL evidence.
+  The loader rejects a foreign state tree while accepting valid runtime
+  evidence append operations.
+- Made typed proposal and manifest readers require exact raw-payload equality
+  with `to_primitive(loaded_value)`, rejecting semantically equivalent but
+  noncanonical UTC timestamp encodings.
+- Removed the duplicate `MatchProposal` dataclass field declarations.
+
+### Verification
+
+```sh
+.venv/bin/python -m unittest tests.shadow_lab.test_match_setup.ProposalApprovalTests -v
+```
+
+Result: **13 tests passed**, including root-move injection, pointer-write
+failure/retry, lock contention, foreign-state refusal, append-only evidence,
+and noncanonical typed-loader regressions.
+
+```sh
+.venv/bin/python -m unittest discover -s tests/shadow_lab -t .
+```
+
+Result: **348 tests passed**.
+
+```sh
+.venv/bin/python -m compileall -q inci_shadow_lab tests/shadow_lab
+git diff --check
+```
+
+Both exited 0 with no diagnostics.
+
+### Concerns
+
+None. The persistent lock file is intentionally retained as an empty regular
+file after release; it contains no approval data and scopes future approvals
+to the same workspace.

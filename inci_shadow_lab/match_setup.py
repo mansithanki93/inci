@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+import fcntl
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 
 from .canonical import digest, record_id
@@ -61,6 +64,9 @@ _ADAPTIVE_PATH = "artifacts/bootstrap-adaptive.json"
 _TRADE_PATH = "artifacts/bootstrap-trade.json"
 _STATE_PATH = "state"
 _MANIFEST_PATH = "run-manifest.json"
+_APPROVALS_PATH = "approvals"
+_CURRENT_APPROVAL_PATH = "current-approval.json"
+_STATE_IDENTITY_PATH = "identity.json"
 _POLL_INTERVAL_SECONDS = 30
 _WORKSPACE_MANIFEST_FIELDS = frozenset({
     "record_id", "manifest_digest", "proposal_digest", "binding_digest",
@@ -72,6 +78,15 @@ _WORKSPACE_MANIFEST_FIELDS = frozenset({
     "reviewed_by", "claim_status", "edge_claim", "mode", "poll_interval_seconds",
     "proposal_path", "binding_path", "prematch_path", "adaptive_path", "trade_path",
     "state_path",
+})
+_APPROVAL_POINTER_FIELDS = frozenset({
+    "record_id", "pointer_digest", "generation", "manifest_digest",
+    "proposal_digest", "state_digest",
+})
+_STATE_IDENTITY_FIELDS = frozenset({
+    "record_id", "identity_digest", "manifest_digest", "proposal_digest",
+    "binding_digest", "prematch_digest", "adaptive_digest", "trade_digest",
+    "state_digest",
 })
 
 
@@ -190,9 +205,6 @@ class MatchProposal:
     player_a_ticker: str
     player_b_ticker: str
     scheduled_at: datetime
-    event_ticker: str
-    player_a_ticker: str
-    player_b_ticker: str
     player_a_market: KalshiMarket
     player_b_market: KalshiMarket
     prepared_at: datetime
@@ -342,10 +354,22 @@ class MatchProposal:
             raise ValueError("proposal_invalid") from None
 
 
-def _state_digest(proposal_digest: str, binding_digest: str) -> str:
+def _state_digest(
+    proposal_digest: str,
+    binding_digest: str,
+    prematch_digest: str,
+    adaptive_digest: str,
+    trade_digest: str,
+) -> str:
     return digest(
-        "approved_workspace_state_v1",
-        {"proposal_digest": proposal_digest, "binding_digest": binding_digest},
+        "approved_workspace_state_v2",
+        {
+            "proposal_digest": proposal_digest,
+            "binding_digest": binding_digest,
+            "prematch_digest": prematch_digest,
+            "adaptive_digest": adaptive_digest,
+            "trade_digest": trade_digest,
+        },
     )
 
 
@@ -417,7 +441,10 @@ class WorkspaceManifest:
             prematch_digest=prematch.artifact_digest,
             adaptive_digest=adaptive.artifact_digest,
             trade_digest=trade_value.artifact_digest,
-            state_digest=_state_digest(proposal.proposal_digest, binding.reviewed_digest),
+            state_digest=_state_digest(
+                proposal.proposal_digest, binding.reviewed_digest, prematch.artifact_digest,
+                adaptive.artifact_digest, trade_value.artifact_digest,
+            ),
             provider_id_namespace=proposal.provider_id_namespace,
             match_id=proposal.match_id,
             player_a_id=proposal.player_a_id,
@@ -458,8 +485,8 @@ class WorkspaceManifest:
             "record_id", "provider_id_namespace", "match_id", "player_a_id", "player_a_name",
             "player_b_id", "player_b_name", "model_id_namespace", "model_player_a_id",
             "model_player_b_id", "tour", "surface", "event_ticker", "player_a_ticker",
-            "player_b_ticker", "reviewed_by", "claim_status", "mode",
-            "proposal_path", "binding_path", "prematch_path", "adaptive_path", "trade_path", "state_path",
+            "player_b_ticker", "reviewed_by", "claim_status", "mode", "proposal_path",
+            "binding_path", "prematch_path", "adaptive_path", "trade_path", "state_path",
         ):
             _text(getattr(self, name), name)
         for name in (
@@ -489,46 +516,19 @@ class WorkspaceManifest:
             or self.adaptive_path != _ADAPTIVE_PATH
             or self.trade_path != _TRADE_PATH
             or self.state_path != _STATE_PATH
-            or self.state_digest != _state_digest(self.proposal_digest, self.binding_digest)
+            or self.state_digest != _state_digest(
+                self.proposal_digest, self.binding_digest, self.prematch_digest,
+                self.adaptive_digest, self.trade_digest,
+            )
         ):
             raise ValueError("workspace_manifest_invalid")
         object.__setattr__(self, "scheduled_at", scheduled_at)
         object.__setattr__(self, "reviewed_at", reviewed_at)
-        values = dict(
-            proposal_digest=self.proposal_digest,
-            binding_digest=self.binding_digest,
-            prematch_digest=self.prematch_digest,
-            adaptive_digest=self.adaptive_digest,
-            trade_digest=self.trade_digest,
-            state_digest=self.state_digest,
-            provider_id_namespace=self.provider_id_namespace,
-            match_id=self.match_id,
-            player_a_id=self.player_a_id,
-            player_a_name=self.player_a_name,
-            player_b_id=self.player_b_id,
-            player_b_name=self.player_b_name,
-            model_id_namespace=self.model_id_namespace,
-            model_player_a_id=self.model_player_a_id,
-            model_player_b_id=self.model_player_b_id,
-            tour=self.tour,
-            surface=self.surface,
-            event_ticker=self.event_ticker,
-            player_a_ticker=self.player_a_ticker,
-            player_b_ticker=self.player_b_ticker,
-            scheduled_at=scheduled_at,
-            reviewed_at=reviewed_at,
-            reviewed_by=self.reviewed_by,
-            claim_status=self.claim_status,
-            edge_claim=self.edge_claim,
-            mode=self.mode,
-            poll_interval_seconds=self.poll_interval_seconds,
-            proposal_path=self.proposal_path,
-            binding_path=self.binding_path,
-            prematch_path=self.prematch_path,
-            adaptive_path=self.adaptive_path,
-            trade_path=self.trade_path,
-            state_path=self.state_path,
-        )
+        values = {
+            name: getattr(self, name)
+            for name in _WORKSPACE_MANIFEST_FIELDS
+            if name not in {"record_id", "manifest_digest"}
+        }
         payload = self._payload(**values)
         if (
             self.record_id != record_id("approved_workspace_v1", payload)
@@ -540,28 +540,132 @@ class WorkspaceManifest:
     def from_dict(cls, value: object) -> "WorkspaceManifest":
         row = _mapping(value, _WORKSPACE_MANIFEST_FIELDS, "workspace_manifest")
         try:
-            return cls(
-                record_id=row["record_id"], manifest_digest=row["manifest_digest"],
-                proposal_digest=row["proposal_digest"], binding_digest=row["binding_digest"],
-                prematch_digest=row["prematch_digest"], adaptive_digest=row["adaptive_digest"],
-                trade_digest=row["trade_digest"], state_digest=row["state_digest"],
-                provider_id_namespace=row["provider_id_namespace"], match_id=row["match_id"],
-                player_a_id=row["player_a_id"], player_a_name=row["player_a_name"],
-                player_b_id=row["player_b_id"], player_b_name=row["player_b_name"],
-                model_id_namespace=row["model_id_namespace"], model_player_a_id=row["model_player_a_id"],
-                model_player_b_id=row["model_player_b_id"], tour=row["tour"], surface=row["surface"],
-                event_ticker=row["event_ticker"], player_a_ticker=row["player_a_ticker"],
-                player_b_ticker=row["player_b_ticker"],
-                scheduled_at=_datetime(row["scheduled_at"], "workspace_scheduled_at"),
-                reviewed_at=_datetime(row["reviewed_at"], "workspace_reviewed_at"),
-                reviewed_by=row["reviewed_by"], claim_status=row["claim_status"], edge_claim=row["edge_claim"],
-                mode=row["mode"], poll_interval_seconds=row["poll_interval_seconds"],
-                proposal_path=row["proposal_path"], binding_path=row["binding_path"],
-                prematch_path=row["prematch_path"], adaptive_path=row["adaptive_path"],
-                trade_path=row["trade_path"], state_path=row["state_path"],
-            )
+            values = dict(row)
+            values["scheduled_at"] = _datetime(values["scheduled_at"], "workspace_scheduled_at")
+            values["reviewed_at"] = _datetime(values["reviewed_at"], "workspace_reviewed_at")
+            return cls(**values)  # type: ignore[arg-type]
         except (TypeError, ValueError):
             raise ValueError("workspace_manifest_invalid") from None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalPointer:
+    """The sole atomic commit marker selecting an immutable approval generation."""
+
+    record_id: str
+    pointer_digest: str
+    generation: str
+    manifest_digest: str
+    proposal_digest: str
+    state_digest: str
+
+    @classmethod
+    def create(cls, manifest: WorkspaceManifest) -> "ApprovalPointer":
+        if type(manifest) is not WorkspaceManifest:
+            raise ValueError("approval_pointer_manifest_invalid")
+        values = {
+            "generation": manifest.manifest_digest,
+            "manifest_digest": manifest.manifest_digest,
+            "proposal_digest": manifest.proposal_digest,
+            "state_digest": manifest.state_digest,
+        }
+        payload = {"version": "approval-pointer-v1", **values}
+        return cls(
+            record_id=record_id("approval_pointer_v1", payload),
+            pointer_digest=digest("approval_pointer_v1", payload),
+            **values,
+        )
+
+    def __post_init__(self) -> None:
+        _text(self.record_id, "pointer_record_id")
+        for name in ("pointer_digest", "generation", "manifest_digest", "proposal_digest", "state_digest"):
+            _digest_text(getattr(self, name), name)
+        if self.generation != self.manifest_digest:
+            raise ValueError("approval_pointer_generation_invalid")
+        values = {
+            "generation": self.generation,
+            "manifest_digest": self.manifest_digest,
+            "proposal_digest": self.proposal_digest,
+            "state_digest": self.state_digest,
+        }
+        payload = {"version": "approval-pointer-v1", **values}
+        if (
+            self.record_id != record_id("approval_pointer_v1", payload)
+            or self.pointer_digest != digest("approval_pointer_v1", payload)
+        ):
+            raise ValueError("approval_pointer_digest_invalid")
+
+    @classmethod
+    def from_dict(cls, value: object) -> "ApprovalPointer":
+        row = _mapping(value, _APPROVAL_POINTER_FIELDS, "approval_pointer")
+        try:
+            return cls(**row)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise ValueError("approval_pointer_invalid") from None
+
+
+@dataclass(frozen=True, slots=True)
+class StateIdentity:
+    """Immutable state-store identity; raw and derived JSONL evidence may append around it."""
+
+    record_id: str
+    identity_digest: str
+    manifest_digest: str
+    proposal_digest: str
+    binding_digest: str
+    prematch_digest: str
+    adaptive_digest: str
+    trade_digest: str
+    state_digest: str
+
+    @classmethod
+    def create(cls, manifest: WorkspaceManifest) -> "StateIdentity":
+        if type(manifest) is not WorkspaceManifest:
+            raise ValueError("state_identity_manifest_invalid")
+        values = {
+            "manifest_digest": manifest.manifest_digest,
+            "proposal_digest": manifest.proposal_digest,
+            "binding_digest": manifest.binding_digest,
+            "prematch_digest": manifest.prematch_digest,
+            "adaptive_digest": manifest.adaptive_digest,
+            "trade_digest": manifest.trade_digest,
+            "state_digest": manifest.state_digest,
+        }
+        payload = {"version": "workspace-state-identity-v1", **values}
+        return cls(
+            record_id=record_id("workspace_state_identity_v1", payload),
+            identity_digest=digest("workspace_state_identity_v1", payload),
+            **values,
+        )
+
+    def __post_init__(self) -> None:
+        _text(self.record_id, "state_identity_record_id")
+        for name in _STATE_IDENTITY_FIELDS - {"record_id"}:
+            _digest_text(getattr(self, name), name)
+        if self.state_digest != _state_digest(
+            self.proposal_digest, self.binding_digest, self.prematch_digest,
+            self.adaptive_digest, self.trade_digest,
+        ):
+            raise ValueError("state_identity_scope_invalid")
+        values = {
+            name: getattr(self, name)
+            for name in _STATE_IDENTITY_FIELDS
+            if name not in {"record_id", "identity_digest"}
+        }
+        payload = {"version": "workspace-state-identity-v1", **values}
+        if (
+            self.record_id != record_id("workspace_state_identity_v1", payload)
+            or self.identity_digest != digest("workspace_state_identity_v1", payload)
+        ):
+            raise ValueError("state_identity_digest_invalid")
+
+    @classmethod
+    def from_dict(cls, value: object) -> "StateIdentity":
+        row = _mapping(value, _STATE_IDENTITY_FIELDS, "state_identity")
+        try:
+            return cls(**row)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise ValueError("state_identity_invalid") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,6 +673,7 @@ class ApprovedWorkspace:
     """Fully revalidated local inputs for the existing paper runtime."""
 
     root: Path
+    generation_root: Path
     manifest: WorkspaceManifest
     proposal: MatchProposal
     binding: Binding
@@ -605,61 +710,95 @@ def _confined_path(root: Path, relative: str, name: str) -> Path:
     return candidate
 
 
+def _approval_directory(root: Path) -> Path:
+    return _confined_path(root, _APPROVALS_PATH, "approvals")
+
+
+def _generation_root(root: Path, generation: str) -> Path:
+    _digest_text(generation, "approval_generation")
+    return _confined_path(_approval_directory(root), generation, "approval_generation")
+
+
+def _validate_generation_entries(generation_root: Path) -> None:
+    expected = {"binding.json", "artifacts", "run-manifest.json", "state"}
+    try:
+        entries = {entry.name: entry for entry in generation_root.iterdir()}
+    except OSError as error:
+        raise ValueError("approval_generation_unavailable") from error
+    if set(entries) != expected or any(entry.is_symlink() for entry in entries.values()):
+        raise ValueError("approval_generation_layout_invalid")
+    if any(not entries[name].is_file() for name in {"binding.json", "run-manifest.json"}):
+        raise ValueError("approval_generation_layout_invalid")
+    artifacts = entries["artifacts"]
+    if artifacts.is_symlink() or not artifacts.is_dir():
+        raise ValueError("approval_generation_layout_invalid")
+    artifact_names = {entry.name: entry for entry in artifacts.iterdir()}
+    if (
+        set(artifact_names) != {
+            "bootstrap-prematch.json", "bootstrap-adaptive.json", "bootstrap-trade.json",
+        }
+        or any(entry.is_symlink() or not entry.is_file() for entry in artifact_names.values())
+    ):
+        raise ValueError("approval_generation_layout_invalid")
+
+
 def _workspace_entries(root: Path, *, approved: bool) -> None:
-    expected = {"proposal.json"}
-    if approved:
-        expected.update({"binding.json", "artifacts", "run-manifest.json", "state"})
     try:
         entries = {entry.name: entry for entry in root.iterdir()}
     except OSError as error:
         raise ValueError("workspace_unavailable") from error
+    expected = {"proposal.json"}
+    if _APPROVALS_PATH in entries:
+        expected.add(_APPROVALS_PATH)
+    if approved:
+        expected.add(_CURRENT_APPROVAL_PATH)
     if set(entries) != expected or any(entry.is_symlink() for entry in entries.values()):
         raise ValueError("workspace_layout_invalid")
-    required_files = {"proposal.json"}
-    if approved:
-        required_files.update({"binding.json", "run-manifest.json"})
-    if any(not entries[name].is_file() for name in required_files):
+    if not entries["proposal.json"].is_file():
         raise ValueError("workspace_layout_invalid")
-    if approved:
-        artifacts = entries["artifacts"]
-        if not artifacts.is_dir() or artifacts.is_symlink():
+    if approved and not entries[_CURRENT_APPROVAL_PATH].is_file():
+        raise ValueError("workspace_layout_invalid")
+    if _APPROVALS_PATH not in entries:
+        if approved:
             raise ValueError("workspace_layout_invalid")
-        try:
-            artifact_entries = {entry.name: entry for entry in artifacts.iterdir()}
-        except OSError as error:
-            raise ValueError("workspace_layout_invalid") from error
-        if (
-            set(artifact_entries) != {
-                "bootstrap-prematch.json", "bootstrap-adaptive.json", "bootstrap-trade.json",
-            }
-            or any(entry.is_symlink() or not entry.is_file() for entry in artifact_entries.values())
-        ):
+        return
+    approvals = entries[_APPROVALS_PATH]
+    if approvals.is_symlink() or not approvals.is_dir():
+        raise ValueError("workspace_layout_invalid")
+    for entry in approvals.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
             raise ValueError("workspace_layout_invalid")
+        if entry.name.startswith(".stage-"):
+            continue
+        _digest_text(entry.name, "approval_generation")
 
 
-def _validate_state_root(state_root: Path) -> None:
+def _validate_state_root(state_root: Path, manifest: WorkspaceManifest) -> None:
+    from .operator_io import load_state_identity
+    from .store import JsonlStore
+
     if state_root.is_symlink() or not state_root.is_dir():
         raise ValueError("workspace_state_invalid")
     try:
         entries = {entry.name: entry for entry in state_root.iterdir()}
     except OSError as error:
         raise ValueError("workspace_state_invalid") from error
-    if set(entries) != {"raw", "derived"}:
+    if set(entries) != {"raw", "derived", _STATE_IDENTITY_PATH}:
         raise ValueError("workspace_state_invalid")
-    for category in entries.values():
+    if entries[_STATE_IDENTITY_PATH].is_symlink() or not entries[_STATE_IDENTITY_PATH].is_file():
+        raise ValueError("workspace_state_invalid")
+    if load_state_identity(entries[_STATE_IDENTITY_PATH]) != StateIdentity.create(manifest):
+        raise ValueError("workspace_state_identity_mismatch")
+    for name in ("raw", "derived"):
+        category = entries[name]
         if category.is_symlink() or not category.is_dir():
             raise ValueError("workspace_state_invalid")
-        try:
-            children = tuple(category.iterdir())
-        except OSError as error:
-            raise ValueError("workspace_state_invalid") from error
+        children = tuple(category.iterdir())
         if any(
             child.is_symlink() or not child.is_file() or child.suffix != ".jsonl"
             for child in children
         ):
             raise ValueError("workspace_state_invalid")
-    from .store import JsonlStore
-
     with JsonlStore(state_root):
         pass
 
@@ -678,7 +817,10 @@ def _validate_approved_workspace(
         or manifest.prematch_digest != prematch.artifact_digest
         or manifest.adaptive_digest != adaptive.artifact_digest
         or manifest.trade_digest != trade_value.artifact_digest
-        or manifest.state_digest != _state_digest(proposal.proposal_digest, binding.reviewed_digest)
+        or manifest.state_digest != _state_digest(
+            proposal.proposal_digest, binding.reviewed_digest, prematch.artifact_digest,
+            adaptive.artifact_digest, trade_value.artifact_digest,
+        )
         or manifest.reviewed_at != binding.reviewed_at
         or manifest.reviewed_by != binding.reviewed_by
     ):
@@ -715,8 +857,12 @@ def _validate_approved_workspace(
         raise ValueError("workspace_artifact_scope_invalid")
 
 
-def load_approved_workspace(workspace: Path | str) -> ApprovedWorkspace:
-    """Load a fully canonical approved workspace without provider or market I/O."""
+def _load_approval_generation(
+    root: Path,
+    generation_root: Path,
+    *,
+    expected_pointer: ApprovalPointer | None = None,
+) -> ApprovedWorkspace:
     from .operator_io import (
         load_adaptive_artifact,
         load_binding,
@@ -726,22 +872,38 @@ def load_approved_workspace(workspace: Path | str) -> ApprovedWorkspace:
         load_workspace_manifest,
     )
 
+    _validate_generation_entries(generation_root)
+    manifest = load_workspace_manifest(_confined_path(generation_root, _MANIFEST_PATH, "manifest"))
+    proposal = load_match_proposal(_confined_path(root, manifest.proposal_path, "proposal"))
+    binding = load_binding(_confined_path(generation_root, manifest.binding_path, "binding"))
+    prematch = load_prematch_artifact(_confined_path(generation_root, manifest.prematch_path, "prematch"))
+    adaptive = load_adaptive_artifact(_confined_path(generation_root, manifest.adaptive_path, "adaptive"))
+    trade_value = load_trade_value_artifact(_confined_path(generation_root, manifest.trade_path, "trade"))
+    state_root = _confined_path(generation_root, manifest.state_path, "state")
+    _validate_approved_workspace(manifest, proposal, binding, prematch, adaptive, trade_value)
+    _validate_state_root(state_root, manifest)
+    if expected_pointer is not None and (
+        expected_pointer.manifest_digest != manifest.manifest_digest
+        or expected_pointer.proposal_digest != manifest.proposal_digest
+        or expected_pointer.state_digest != manifest.state_digest
+        or expected_pointer.generation != generation_root.name
+    ):
+        raise ValueError("approval_pointer_mismatch")
+    return ApprovedWorkspace(
+        root=root, generation_root=generation_root, manifest=manifest, proposal=proposal,
+        binding=binding, prematch=prematch, adaptive=adaptive, trade_value=trade_value,
+        state_root=state_root,
+    )
+
+
+def load_approved_workspace(workspace: Path | str) -> ApprovedWorkspace:
+    """Load the pointer-selected canonical generation without provider or market I/O."""
+    from .operator_io import load_approval_pointer
+
     root = _workspace_root(workspace)
     _workspace_entries(root, approved=True)
-    manifest_path = _confined_path(root, _MANIFEST_PATH, "manifest")
-    manifest = load_workspace_manifest(manifest_path)
-    proposal = load_match_proposal(_confined_path(root, manifest.proposal_path, "proposal"))
-    binding = load_binding(_confined_path(root, manifest.binding_path, "binding"))
-    prematch = load_prematch_artifact(_confined_path(root, manifest.prematch_path, "prematch"))
-    adaptive = load_adaptive_artifact(_confined_path(root, manifest.adaptive_path, "adaptive"))
-    trade_value = load_trade_value_artifact(_confined_path(root, manifest.trade_path, "trade"))
-    state_root = _confined_path(root, manifest.state_path, "state")
-    _validate_approved_workspace(manifest, proposal, binding, prematch, adaptive, trade_value)
-    _validate_state_root(state_root)
-    return ApprovedWorkspace(
-        root=root, manifest=manifest, proposal=proposal, binding=binding,
-        prematch=prematch, adaptive=adaptive, trade_value=trade_value, state_root=state_root,
-    )
+    pointer = load_approval_pointer(_confined_path(root, _CURRENT_APPROVAL_PATH, "approval_pointer"))
+    return _load_approval_generation(root, _generation_root(root, pointer.generation), expected_pointer=pointer)
 
 
 def _approval_artifacts(
@@ -803,67 +965,106 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def approve_proposal(
-    workspace: Path | str,
-    proposal_digest: str,
-    reviewed_by: str,
-    reviewed_at: datetime,
-) -> WorkspaceManifest:
-    """Atomically publish one digest-bound, neutral paper-only workspace."""
-    from .operator_io import load_match_proposal, write_operator_json
+@contextmanager
+def _approval_lock(root: Path):
+    lock_path = root.parent / f".{root.name}.approval.lock"
+    try:
+        metadata = lock_path.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or lock_path.is_symlink():
+            raise ValueError("approval_lock_invalid")
+    except FileNotFoundError:
+        pass
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
+
+def _stage_generation(
+    root: Path,
+    proposal: MatchProposal,
+    binding: Binding,
+    prematch: PrematchArtifact,
+    adaptive: AdaptiveArtifact,
+    trade_value: TradeValueArtifact,
+    manifest: WorkspaceManifest,
+) -> None:
+    from .operator_io import write_operator_json
     from .store import JsonlStore
 
-    root = _workspace_root(workspace)
-    _workspace_entries(root, approved=False) if not (root / _MANIFEST_PATH).exists() else None
-    proposal_path = _confined_path(root, _PROPOSAL_PATH, "proposal")
-    proposal = load_match_proposal(proposal_path)
-    _digest_text(proposal_digest, "proposal_digest")
-    if proposal_digest != proposal.proposal_digest:
-        raise ValueError("proposal_digest_mismatch")
-    _text(reviewed_by, "reviewed_by")
-    reviewed_time = _utc(reviewed_at, "reviewed_at")
-    if reviewed_time >= proposal.scheduled_at:
-        raise ValueError("approval_not_prestart")
-    binding, prematch, adaptive, trade_value, manifest = _approval_artifacts(
-        proposal, reviewed_by, reviewed_time,
-    )
-    manifest_path = root / _MANIFEST_PATH
-    if manifest_path.exists():
-        existing = load_approved_workspace(root)
-        if existing.manifest != manifest:
-            raise ValueError("approved_workspace_conflict")
-        return existing.manifest
-    _workspace_entries(root, approved=False)
-    proposal_bytes = proposal_path.read_bytes()
-    stage = Path(tempfile.mkdtemp(prefix=f".{root.name}.approval-", dir=root.parent))
-    backup: Path | None = None
-    published = False
+    approvals = root / _APPROVALS_PATH
+    created_approvals = not approvals.exists()
+    approvals.mkdir(exist_ok=True)
+    approvals = _approval_directory(root)
+    generation_root = approvals / manifest.manifest_digest
+    stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=approvals))
     try:
-        write_operator_json(stage / _PROPOSAL_PATH, proposal)
         write_operator_json(stage / _BINDING_PATH, binding)
         write_operator_json(stage / _PREMATCH_PATH, prematch)
         write_operator_json(stage / _ADAPTIVE_PATH, adaptive)
         write_operator_json(stage / _TRADE_PATH, trade_value)
         with JsonlStore(stage / _STATE_PATH):
             pass
+        write_operator_json(stage / _STATE_PATH / _STATE_IDENTITY_PATH, StateIdentity.create(manifest))
         write_operator_json(stage / _MANIFEST_PATH, manifest)
-        load_approved_workspace(stage)
-        if proposal_path.read_bytes() != proposal_bytes:
-            raise ValueError("proposal_changed_during_approval")
-        backup = Path(tempfile.mkdtemp(prefix=f".{root.name}.rollback-", dir=root.parent))
-        backup.rmdir()
-        os.replace(root, backup)
-        try:
-            os.replace(stage, root)
-        except BaseException:
-            os.replace(backup, root)
-            raise
-        published = True
-        _fsync_directory(root.parent)
-        _remove_approval_stage(backup)
+        _load_approval_generation(root, stage)
+        os.replace(stage, generation_root)
+        _fsync_directory(approvals)
+    except BaseException:
+        _remove_approval_stage(stage)
+        if created_approvals:
+            try:
+                approvals.rmdir()
+            except OSError:
+                pass
+        raise
+
+
+def approve_proposal(
+    workspace: Path | str,
+    proposal_digest: str,
+    reviewed_by: str,
+    reviewed_at: datetime,
+) -> WorkspaceManifest:
+    """Publish one immutable generation, then atomically commit only its pointer."""
+    from .operator_io import load_match_proposal, write_operator_json
+
+    root = _workspace_root(workspace)
+    with _approval_lock(root):
+        _workspace_entries(root, approved=(root / _CURRENT_APPROVAL_PATH).exists())
+        proposal_path = _confined_path(root, _PROPOSAL_PATH, "proposal")
+        proposal = load_match_proposal(proposal_path)
+        _digest_text(proposal_digest, "proposal_digest")
+        if proposal_digest != proposal.proposal_digest:
+            raise ValueError("proposal_digest_mismatch")
+        _text(reviewed_by, "reviewed_by")
+        reviewed_time = _utc(reviewed_at, "reviewed_at")
+        if reviewed_time >= proposal.scheduled_at:
+            raise ValueError("approval_not_prestart")
+        binding, prematch, adaptive, trade_value, manifest = _approval_artifacts(
+            proposal, reviewed_by, reviewed_time,
+        )
+        pointer_path = root / _CURRENT_APPROVAL_PATH
+        if pointer_path.exists():
+            existing = load_approved_workspace(root)
+            if existing.manifest != manifest:
+                raise ValueError("approved_workspace_conflict")
+            return existing.manifest
+        approvals = root / _APPROVALS_PATH
+        generation_root = approvals / manifest.manifest_digest
+        if generation_root.exists():
+            existing = _load_approval_generation(root, _generation_root(root, manifest.manifest_digest))
+            if existing.manifest != manifest:
+                raise ValueError("approval_generation_conflict")
+        else:
+            _stage_generation(
+                root, proposal, binding, prematch, adaptive, trade_value, manifest,
+            )
+        write_operator_json(pointer_path, ApprovalPointer.create(manifest))
+        _fsync_directory(root)
         return manifest
-    finally:
-        if not published:
-            _remove_approval_stage(stage)
-        if backup is not None and backup.exists() and root.exists():
-            _remove_approval_stage(backup)

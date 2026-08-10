@@ -4,12 +4,17 @@ from dataclasses import FrozenInstanceError, asdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from copy import deepcopy
+import fcntl
+import json
+import os
 from pathlib import Path
+import shutil
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
-from inci_shadow_lab.canonical import to_primitive
+from inci_shadow_lab.canonical import canonical_json_bytes, digest, to_primitive
 from inci_shadow_lab.contracts import Binding
 from inci_shadow_lab.kalshi_public import KalshiMarket, KalshiSettlement, SettlementState
 from inci_shadow_lab.live_tennis import LiveTennisMatch, normalize_enrollment_match
@@ -19,7 +24,13 @@ from inci_shadow_lab.match_setup import (
     approve_proposal,
     load_approved_workspace,
 )
-from inci_shadow_lab.operator_io import OperatorJsonError, write_operator_json
+from inci_shadow_lab.operator_io import (
+    OperatorJsonError,
+    load_match_proposal,
+    load_workspace_manifest,
+    write_operator_json,
+)
+from inci_shadow_lab.store import JsonlStore
 
 
 UTC = timezone.utc
@@ -87,6 +98,20 @@ def proposal(**overrides: object) -> MatchProposal:
     }
     values.update(overrides)
     return MatchProposal.create(**values)  # type: ignore[arg-type]
+
+
+def approved_generation_root(approved: object) -> Path:
+    return approved.state_root.parent  # type: ignore[union-attr]
+
+
+def canonical_envelope_with_payload(path: Path, payload: dict[str, object]) -> None:
+    envelope = json.loads(path.read_text(encoding="ascii"))
+    assert isinstance(envelope, dict)
+    envelope["payload"] = payload
+    envelope["payload_digest"] = digest(
+        "operator_json_payload", {"kind": envelope["kind"], "payload": payload},
+    )
+    path.write_bytes(canonical_json_bytes(envelope) + b"\n")
 
 
 class MatchProposalTests(unittest.TestCase):
@@ -203,11 +228,13 @@ class ProposalApprovalTests(unittest.TestCase):
                 {path.relative_to(workspace).as_posix() for path in workspace.rglob("*") if path.is_file()},
                 {
                     "proposal.json",
-                    "binding.json",
-                    "artifacts/bootstrap-prematch.json",
-                    "artifacts/bootstrap-adaptive.json",
-                    "artifacts/bootstrap-trade.json",
-                    "run-manifest.json",
+                    "current-approval.json",
+                    f"approvals/{manifest.manifest_digest}/binding.json",
+                    f"approvals/{manifest.manifest_digest}/artifacts/bootstrap-prematch.json",
+                    f"approvals/{manifest.manifest_digest}/artifacts/bootstrap-adaptive.json",
+                    f"approvals/{manifest.manifest_digest}/artifacts/bootstrap-trade.json",
+                    f"approvals/{manifest.manifest_digest}/run-manifest.json",
+                    f"approvals/{manifest.manifest_digest}/state/identity.json",
                 },
             )
             self.assertEqual(approved.binding.reviewed_by, "reviewer-17")
@@ -246,8 +273,8 @@ class ProposalApprovalTests(unittest.TestCase):
                 ("historical-ada", "historical-bea"),
             )
             self.assertEqual(approved.prematch.supported_tour_surfaces, (("ATP", "HARD"),))
-            self.assertTrue((workspace / "state" / "raw").is_dir())
-            self.assertTrue((workspace / "state" / "derived").is_dir())
+            self.assertTrue((approved.state_root / "raw").is_dir())
+            self.assertTrue((approved.state_root / "derived").is_dir())
 
     def test_approval_requires_exact_prestart_digest_and_is_idempotent_only_for_the_same_review(self) -> None:
         """Changing the digest, cutoff, or reviewer must not silently replace an approved run."""
@@ -277,7 +304,7 @@ class ProposalApprovalTests(unittest.TestCase):
             value = proposal()
             write_operator_json(workspace / "proposal.json", value)
             approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
-            manifest_path = workspace / "run-manifest.json"
+            manifest_path = approved_generation_root(load_approved_workspace(workspace)) / "run-manifest.json"
             data = manifest_path.read_bytes()
             manifest_path.write_bytes(data.replace(b"bootstrap-trade.json", b"../outside-trade.json"))
             with self.assertRaises(OperatorJsonError):
@@ -291,7 +318,7 @@ class ProposalApprovalTests(unittest.TestCase):
             value = proposal()
             write_operator_json(workspace / "proposal.json", value)
             approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
-            (workspace / "artifacts" / "unreviewed.json").write_text("{}", encoding="ascii")
+            (approved_generation_root(load_approved_workspace(workspace)) / "artifacts" / "unreviewed.json").write_text("{}", encoding="ascii")
             with self.assertRaises(ValueError):
                 load_approved_workspace(workspace)
 
@@ -330,8 +357,9 @@ class ProposalApprovalTests(unittest.TestCase):
                 adaptive=approved.adaptive,
                 trade_value=approved.trade_value,
             )
-            write_operator_json(workspace / "binding.json", forged_binding)
-            write_operator_json(workspace / "run-manifest.json", forged_manifest)
+            generation = approved_generation_root(approved)
+            write_operator_json(generation / "binding.json", forged_binding)
+            write_operator_json(generation / "run-manifest.json", forged_manifest)
             with self.assertRaises(ValueError):
                 load_approved_workspace(workspace)
 
@@ -349,6 +377,156 @@ class ProposalApprovalTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "injected publication failure"):
                     approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
             self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
+
+    def test_approval_never_renames_away_the_canonical_workspace_root(self) -> None:
+        """A crash must leave the old pointer-visible workspace in place, never an absent root."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            real_replace = os.replace
+
+            def refuse_root_move(source: Path | str, target: Path | str) -> None:
+                if Path(source) == workspace:
+                    raise OSError("workspace root must remain visible")
+                real_replace(source, target)
+
+            with patch("inci_shadow_lab.match_setup.os.replace", side_effect=refuse_root_move):
+                approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            self.assertTrue(workspace.is_dir())
+            self.assertEqual(load_approved_workspace(workspace).manifest.reviewed_by, "reviewer-17")
+
+    def test_pointer_write_failure_leaves_only_an_ignored_generation_until_retry(self) -> None:
+        """A durable orphan must not become approval until the one pointer commit succeeds."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            original = write_operator_json
+
+            def fail_pointer(path: Path | str, typed_value: object) -> None:
+                if Path(path).name == "current-approval.json":
+                    raise OSError("injected pointer failure")
+                original(path, typed_value)
+
+            with patch("inci_shadow_lab.operator_io.write_operator_json", side_effect=fail_pointer):
+                with self.assertRaisesRegex(OSError, "injected pointer failure"):
+                    approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            self.assertFalse((workspace / "current-approval.json").exists())
+            self.assertTrue(any((workspace / "approvals").iterdir()))
+            with self.assertRaises(ValueError):
+                load_approved_workspace(workspace)
+            self.assertEqual(
+                approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at).reviewed_by,
+                "reviewer-17",
+            )
+
+    def test_approval_holds_one_workspace_lock_across_check_and_publication(self) -> None:
+        """A competing reviewer must wait until the first reviewer has committed its pointer."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        entered = threading.Event()
+        release = threading.Event()
+        result: list[BaseException | object] = []
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            from inci_shadow_lab import match_setup
+
+            original = match_setup._approval_artifacts
+
+            def paused(*args: object, **kwargs: object) -> object:
+                entered.set()
+                self.assertTrue(release.wait(timeout=5))
+                return original(*args, **kwargs)
+
+            def approve_first() -> None:
+                try:
+                    result.append(approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at))
+                except BaseException as error:
+                    result.append(error)
+
+            with patch("inci_shadow_lab.match_setup._approval_artifacts", side_effect=paused):
+                worker = threading.Thread(target=approve_first)
+                worker.start()
+                self.assertTrue(entered.wait(timeout=5))
+                lock_path = workspace.parent / ".match-41.approval.lock"
+                descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(descriptor)
+                release.set()
+                worker.join(timeout=5)
+            self.assertEqual(len(result), 1)
+            self.assertNotIsInstance(result[0], BaseException)
+            with self.assertRaises(ValueError):
+                approve_proposal(workspace, value.proposal_digest, "other-reviewer", reviewed_at)
+
+    def test_workspace_loader_rejects_a_foreign_valid_state_tree(self) -> None:
+        """A state journal from another approval must not inherit this approval's models or binding."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_workspace = root / "match-41-a"
+            second_workspace = root / "match-41-b"
+            value = proposal()
+            write_operator_json(first_workspace / "proposal.json", value)
+            write_operator_json(second_workspace / "proposal.json", value)
+            approve_proposal(first_workspace, value.proposal_digest, "reviewer-a", reviewed_at)
+            approve_proposal(second_workspace, value.proposal_digest, "reviewer-b", reviewed_at)
+            first = load_approved_workspace(first_workspace)
+            second = load_approved_workspace(second_workspace)
+            shutil.rmtree(first.state_root)
+            shutil.copytree(second.state_root, first.state_root)
+            with self.assertRaises(ValueError):
+                load_approved_workspace(first_workspace)
+
+    def test_state_identity_stays_valid_when_runtime_evidence_grows(self) -> None:
+        """Append-only runtime evidence must not change the immutable approval identity."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            manifest = approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            approved = load_approved_workspace(workspace)
+            with JsonlStore(approved.state_root) as store:
+                self.assertTrue(store.append("raw_runtime", {"record_id": "runtime-1", "kind": "tick"}))
+            self.assertEqual(load_approved_workspace(workspace).manifest.state_digest, manifest.state_digest)
+
+    def test_typed_proposal_loader_rejects_semantic_but_noncanonical_timestamps(self) -> None:
+        """A digest-valid timestamp spelling must still be the one canonical spelling on disk."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "proposal.json"
+            write_operator_json(path, proposal())
+            envelope = json.loads(path.read_text(encoding="ascii"))
+            assert isinstance(envelope, dict) and isinstance(envelope["payload"], dict)
+            payload = deepcopy(envelope["payload"])
+            payload["prepared_at"] = "2026-08-10T18:00:00Z"
+            canonical_envelope_with_payload(path, payload)
+            with self.assertRaises(OperatorJsonError):
+                load_match_proposal(path)
+
+    def test_typed_manifest_loader_rejects_semantic_but_noncanonical_timestamps(self) -> None:
+        """Manifest time spellings must be canonical before they become a local approval boundary."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            path = approved_generation_root(load_approved_workspace(workspace)) / "run-manifest.json"
+            envelope = json.loads(path.read_text(encoding="ascii"))
+            assert isinstance(envelope, dict) and isinstance(envelope["payload"], dict)
+            payload = deepcopy(envelope["payload"])
+            payload["reviewed_at"] = "2026-08-10T18:01:00Z"
+            canonical_envelope_with_payload(path, payload)
+            with self.assertRaises(OperatorJsonError):
+                load_workspace_manifest(path)
 
 
 if __name__ == "__main__":

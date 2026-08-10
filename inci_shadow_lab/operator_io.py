@@ -12,7 +12,12 @@ import tempfile
 from .adaptive import AdaptiveArtifact
 from .canonical import canonical_json_bytes, digest, to_primitive
 from .contracts import Binding
-from .match_setup import MatchProposal, WorkspaceManifest
+from .match_setup import (
+    ApprovalPointer,
+    MatchProposal,
+    StateIdentity,
+    WorkspaceManifest,
+)
 from .prematch import (
     PlayerRating,
     PrematchArtifact,
@@ -85,6 +90,10 @@ def _kind(value: object) -> str:
         return "match_proposal"
     if type(value) is WorkspaceManifest:
         return "workspace_manifest"
+    if type(value) is ApprovalPointer:
+        return "approval_pointer"
+    if type(value) is StateIdentity:
+        return "workspace_state_identity"
     if type(value) is Binding:
         return "binding"
     if type(value) is PrematchArtifact:
@@ -228,16 +237,46 @@ def load_binding(path: Path | str) -> Binding:
 
 def load_match_proposal(path: Path | str) -> MatchProposal:
     try:
-        return MatchProposal.from_dict(_envelope(path, "match_proposal"))
+        payload = _envelope(path, "match_proposal")
+        proposal = MatchProposal.from_dict(payload)
     except ValueError as error:
         raise OperatorJsonError("match_proposal_invalid") from error
+    if payload != to_primitive(proposal):
+        raise OperatorJsonError("match_proposal_not_canonical")
+    return proposal
 
 
 def load_workspace_manifest(path: Path | str) -> WorkspaceManifest:
     try:
-        return WorkspaceManifest.from_dict(_envelope(path, "workspace_manifest"))
+        payload = _envelope(path, "workspace_manifest")
+        manifest = WorkspaceManifest.from_dict(payload)
     except ValueError as error:
         raise OperatorJsonError("workspace_manifest_invalid") from error
+    if payload != to_primitive(manifest):
+        raise OperatorJsonError("workspace_manifest_not_canonical")
+    return manifest
+
+
+def load_approval_pointer(path: Path | str) -> ApprovalPointer:
+    try:
+        payload = _envelope(path, "approval_pointer")
+        pointer = ApprovalPointer.from_dict(payload)
+    except ValueError as error:
+        raise OperatorJsonError("approval_pointer_invalid") from error
+    if payload != to_primitive(pointer):
+        raise OperatorJsonError("approval_pointer_not_canonical")
+    return pointer
+
+
+def load_state_identity(path: Path | str) -> StateIdentity:
+    try:
+        payload = _envelope(path, "workspace_state_identity")
+        identity = StateIdentity.from_dict(payload)
+    except ValueError as error:
+        raise OperatorJsonError("workspace_state_identity_invalid") from error
+    if payload != to_primitive(identity):
+        raise OperatorJsonError("workspace_state_identity_not_canonical")
+    return identity
 
 
 _PREMATCH_FIELDS = {
