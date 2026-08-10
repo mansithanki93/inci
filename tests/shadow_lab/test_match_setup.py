@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError, asdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from copy import deepcopy
 import unittest
 
 from inci_shadow_lab.canonical import to_primitive
@@ -63,7 +64,7 @@ def market(
 
 def proposal(**overrides: object) -> MatchProposal:
     values: dict[str, object] = {
-        "match": enrolled_match(),
+        "enrollment": enrolled_match(),
         "provider_id_namespace": "livetennisapi:v1",
         "model_id_namespace": "historical-csv-v1",
         "model_player_a_id": "historical-ada",
@@ -123,7 +124,32 @@ class MatchProposalTests(unittest.TestCase):
             3, "completed", "hard", SCHEDULED,
         )
         with self.assertRaises(ValueError):
-            proposal(match=completed)
+            proposal(enrollment=completed)
+
+    def test_proposal_requires_upcoming_enrollment_proof_not_a_generic_live_match(self) -> None:
+        """A generic/live match object lacks durable proof that setup happened before first serve."""
+        enrolled = enrolled_match()
+        self.assertNotIsInstance(enrolled, LiveTennisMatch)
+        live = LiveTennisMatch(
+            "lt-match-41", "atp", "lt-player-a", "Ada Ace", "lt-player-b", "Bea Break",
+            3, "live", "hard", SCHEDULED,
+        )
+        with self.assertRaises(ValueError):
+            proposal(enrollment=live)
+
+    def test_round_trip_rejects_missing_false_or_forged_enrollment_eligibility(self) -> None:
+        """Removing the provider-bound main-draw/singles proof would admit a generic match shape."""
+        serialized = to_primitive(proposal())
+        assert isinstance(serialized, dict)
+        for name, mutator in (
+            ("missing singles", lambda row: row["enrollment"].pop("singles")),
+            ("false main draw", lambda row: row["enrollment"].__setitem__("main_draw", False)),
+            ("forged proof", lambda row: row["enrollment"].__setitem__("eligibility_digest", "0" * 64)),
+        ):
+            candidate = deepcopy(serialized)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                mutator(candidate)
+                MatchProposal.from_dict(candidate)
 
     def test_proposal_is_frozen_and_has_no_secret_representable_field(self) -> None:
         """A setup record must not retain mutable or credential-bearing state."""
@@ -132,7 +158,7 @@ class MatchProposalTests(unittest.TestCase):
             value.mode = "live"  # type: ignore[misc]
         with self.assertRaises(TypeError):
             MatchProposal.create(
-                match=enrolled_match(), provider_id_namespace="livetennisapi:v1",
+                enrollment=enrolled_match(), provider_id_namespace="livetennisapi:v1",
                 model_id_namespace="historical-csv-v1", model_player_a_id="historical-ada",
                 model_player_b_id="historical-bea", player_a_ticker="KXATP-26AUG10-ADA",
                 player_b_ticker="KXATP-26AUG10-BEA", player_a_market=market("KXATP-26AUG10-ADA"),

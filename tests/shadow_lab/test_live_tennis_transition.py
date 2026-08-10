@@ -8,6 +8,7 @@ from inci_shadow_lab.contracts import PlayerSide, Score, TransitionKind
 from inci_shadow_lab.live_tennis import (
     LiveTennisMatch,
     LiveTennisScore,
+    EnrollmentMatch,
     normalize_enrollment_match,
     normalize_match,
     normalize_score,
@@ -88,9 +89,11 @@ class LiveTennisNormalizationTests(unittest.TestCase):
         enrolled = normalize_enrollment_match(upcoming)
         self.assertIsNotNone(enrolled)
         assert enrolled is not None
-        self.assertEqual(enrolled.status, "upcoming")
-        self.assertEqual(enrolled.scheduled_at, datetime(2026, 8, 7, 11, 0, tzinfo=UTC))
+        self.assertIsInstance(enrolled, EnrollmentMatch)
+        self.assertEqual((enrolled.status, enrolled.main_draw, enrolled.singles, enrolled.best_of), ("upcoming", True, True, 3))
+        self.assertEqual(enrolled.match.scheduled_at, datetime(2026, 8, 7, 11, 0, tzinfo=UTC))
         self.assertIsNone(normalize_match(upcoming))
+        self.assertIsNone(normalize_enrollment_match(match_payload(status="live")))
         for invalid in (
             match_payload(tour="itf", status="upcoming"),
             match_payload(is_doubles=True, status="upcoming"),

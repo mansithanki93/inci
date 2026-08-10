@@ -87,3 +87,59 @@ OK
 None for Task 1. The local `.venv` is ignored/untracked and was created only
 to run the required tests because the assigned worktree had no pre-existing
 test environment.
+
+## Review fix round 1
+
+### RED
+
+Command:
+
+```sh
+.venv/bin/python -m unittest \
+  tests.shadow_lab.test_live_tennis_transition.LiveTennisNormalizationTests.test_enrollment_normalization_allows_upcoming_without_relaxing_runtime_match_normalization \
+  tests.shadow_lab.test_match_setup.MatchProposalTests.test_proposal_requires_upcoming_enrollment_proof_not_a_generic_live_match
+```
+
+Output before this fix:
+
+```text
+FAIL: normalize_enrollment_match(match_payload(status="live")) returned LiveTennisMatch(... status='live' ...)
+FAIL: normalize_enrollment_match(...) returned a generic LiveTennisMatch
+```
+
+### Fix
+
+- Enrollment now accepts **only** `upcoming`; live/completed remain runtime-only.
+- `normalize_enrollment_match` now returns frozen `EnrollmentMatch`, not the
+  generic runtime match. It binds the normalized match, raw source digest,
+  explicit `main_draw=true`, `singles=true`, `best_of=3`, `status=upcoming`,
+  and a domain-separated eligibility digest.
+- `MatchProposal.create` accepts only that exact proof type. The proposal
+  serializes and hashes the proof, and strict round-trip loading rejects a
+  missing, false, or forged eligibility field.
+
+### GREEN and verification
+
+Command:
+
+```sh
+.venv/bin/python -m unittest tests.shadow_lab.test_match_setup tests.shadow_lab.test_live_tennis_transition && \
+  .venv/bin/python -m compileall -q inci_shadow_lab tests/shadow_lab && \
+  git diff --check
+```
+
+Output:
+
+```text
+.................
+----------------------------------------------------------------------
+Ran 17 tests in 0.004s
+
+OK
+```
+
+`compileall` and `git diff --check` exited 0 with no additional output.
+
+### Review-fix commit
+
+`Harden proposal enrollment proof`

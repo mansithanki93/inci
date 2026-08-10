@@ -15,7 +15,7 @@ from .kalshi_public import (
     SettlementState,
     validate_market_evidence,
 )
-from .live_tennis import LiveTennisMatch
+from .live_tennis import EnrollmentMatch, LiveTennisMatch
 
 
 _UTC = timezone.utc
@@ -30,13 +30,21 @@ _PROPOSAL_FIELDS = frozenset({
     "model_id_namespace", "model_player_a_id", "model_player_b_id", "tour",
     "surface", "scheduled_at", "event_ticker", "player_a_ticker",
     "player_b_ticker", "player_a_market", "player_b_market", "prepared_at",
-    "claim_status", "edge_claim", "mode",
+    "claim_status", "edge_claim", "mode", "enrollment",
 })
 _MARKET_FIELDS = frozenset({
     "record_id", "market_ticker", "event_ticker", "lifecycle", "captured_at",
     "settlement", "source_digest",
 })
 _SETTLEMENT_FIELDS = frozenset({"state", "yes_payout", "settled_at"})
+_ENROLLMENT_FIELDS = frozenset({
+    "match", "source_digest", "main_draw", "singles", "best_of", "status",
+    "eligibility_digest",
+})
+_LIVE_MATCH_FIELDS = frozenset({
+    "match_id", "tour", "player_a_id", "player_a_name", "player_b_id",
+    "player_b_name", "best_of", "status", "surface", "scheduled_at",
+})
 
 
 def _utc(value: object, name: str) -> datetime:
@@ -102,9 +110,30 @@ def _market_from_dict(value: object) -> KalshiMarket:
         raise ValueError("proposal_market_invalid") from None
 
 
+def _enrollment_from_dict(value: object) -> EnrollmentMatch:
+    row = _mapping(value, _ENROLLMENT_FIELDS, "proposal_enrollment")
+    match_row = _mapping(row["match"], _LIVE_MATCH_FIELDS, "proposal_enrollment_match")
+    try:
+        match = LiveTennisMatch(
+            match_id=match_row["match_id"], tour=match_row["tour"],
+            player_a_id=match_row["player_a_id"], player_a_name=match_row["player_a_name"],
+            player_b_id=match_row["player_b_id"], player_b_name=match_row["player_b_name"],
+            best_of=match_row["best_of"], status=match_row["status"],
+            surface=match_row["surface"],
+            scheduled_at=_datetime(match_row["scheduled_at"], "proposal_enrollment_scheduled_at"),
+        )
+        return EnrollmentMatch(
+            match=match, source_digest=row["source_digest"], main_draw=row["main_draw"],
+            singles=row["singles"], best_of=row["best_of"], status=row["status"],
+            eligibility_digest=row["eligibility_digest"],
+        )
+    except (TypeError, ValueError):
+        raise ValueError("proposal_enrollment_invalid") from None
+
+
 @dataclass(frozen=True, slots=True)
 class MatchProposal:
-    """A deterministic, non-secret review record for exactly two public markets."""
+    """A deterministic, non-secret record for one source-bound upcoming enrollment."""
 
     record_id: str
     proposal_digest: str
@@ -129,12 +158,13 @@ class MatchProposal:
     claim_status: str
     edge_claim: bool
     mode: str
+    enrollment: EnrollmentMatch
 
     @classmethod
     def create(
         cls,
         *,
-        match: LiveTennisMatch,
+        enrollment: EnrollmentMatch,
         provider_id_namespace: str,
         model_id_namespace: str,
         model_player_a_id: str,
@@ -146,12 +176,12 @@ class MatchProposal:
         prepared_at: datetime,
     ) -> "MatchProposal":
         if (
-            type(match) is not LiveTennisMatch
-            or match.status not in {"upcoming", "live"}
+            type(enrollment) is not EnrollmentMatch
             or type(player_a_market) is not KalshiMarket
             or type(player_b_market) is not KalshiMarket
         ):
             raise ValueError("proposal_match_invalid")
+        match = enrollment.match
         values = cls._payload(
             provider_id_namespace=provider_id_namespace, match_id=match.match_id,
             player_a_id=match.player_a_id, player_a_name=match.player_a_name,
@@ -161,6 +191,7 @@ class MatchProposal:
             scheduled_at=match.scheduled_at, event_ticker=player_a_market.event_ticker,
             player_a_ticker=player_a_ticker, player_b_ticker=player_b_ticker,
             player_a_market=player_a_market, player_b_market=player_b_market, prepared_at=prepared_at,
+            enrollment=enrollment,
         )
         proposal_digest = digest("match_proposal_v1", values)
         fields = {name: value for name, value in values.items() if name != "version"}
@@ -183,10 +214,21 @@ class MatchProposal:
             _text(getattr(self, name), name)
         if self.provider_id_namespace != _PROVIDER_ID_NAMESPACE or self.model_id_namespace != _MODEL_ID_NAMESPACE:
             raise ValueError("proposal_namespace_invalid")
+        if type(self.enrollment) is not EnrollmentMatch:
+            raise ValueError("proposal_enrollment_invalid")
+        match = self.enrollment.match
         if self.tour not in {"ATP", "WTA"} or self.surface not in {"HARD", "CLAY", "GRASS"}:
             raise ValueError("proposal_scope_invalid")
         if (
-            self.player_a_id == self.player_b_id
+            self.match_id != match.match_id
+            or self.player_a_id != match.player_a_id
+            or self.player_a_name != match.player_a_name
+            or self.player_b_id != match.player_b_id
+            or self.player_b_name != match.player_b_name
+            or self.tour != match.tour.upper()
+            or self.surface != match.surface.upper()
+            or self.scheduled_at != match.scheduled_at
+            or self.player_a_id == self.player_b_id
             or self.model_player_a_id == self.model_player_b_id
             or self.player_a_ticker == self.player_b_ticker
             or self.claim_status != _CLAIM_STATUS
@@ -229,7 +271,7 @@ class MatchProposal:
             scheduled_at=scheduled_at, event_ticker=self.event_ticker,
             player_a_ticker=self.player_a_ticker, player_b_ticker=self.player_b_ticker,
             player_a_market=self.player_a_market, player_b_market=self.player_b_market,
-            prepared_at=prepared_at,
+            prepared_at=prepared_at, enrollment=self.enrollment,
         )
         if self.proposal_digest != digest("match_proposal_v1", payload) or self.record_id != record_id("match_proposal_v1", payload):
             raise ValueError("proposal_digest_invalid")
@@ -251,6 +293,7 @@ class MatchProposal:
                 player_b_market=_market_from_dict(row["player_b_market"]),
                 prepared_at=_datetime(row["prepared_at"], "proposal_prepared_at"),
                 claim_status=row["claim_status"], edge_claim=row["edge_claim"], mode=row["mode"],
+                enrollment=_enrollment_from_dict(row["enrollment"]),
             )
         except (TypeError, ValueError):
             raise ValueError("proposal_invalid") from None

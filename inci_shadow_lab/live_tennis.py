@@ -6,7 +6,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
+import re
 
+from .canonical import digest
 from .contracts import PlayerSide, Score
 
 
@@ -14,8 +16,9 @@ _UTC = timezone.utc
 _POINTS = frozenset({"0", "15", "30", "40", "AD"})
 _ELIGIBLE_TOURS = frozenset({"atp", "wta"})
 _RUNTIME_STATUSES = frozenset({"live", "completed"})
-_ENROLLMENT_STATUSES = frozenset({"upcoming", "live"})
+_ENROLLMENT_STATUSES = frozenset({"upcoming"})
 _MATCH_STATUSES = _RUNTIME_STATUSES | _ENROLLMENT_STATUSES
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def _utc_datetime(value: object) -> datetime | None:
@@ -95,7 +98,7 @@ def _qualifying(row: Mapping[str, object]) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class LiveTennisMatch:
-    """The stable identity and explicit eligibility proof for one provider match."""
+    """The stable identity for one normalized provider match."""
 
     match_id: str
     tour: str
@@ -126,6 +129,53 @@ class LiveTennisMatch:
     @property
     def identity(self) -> tuple[str, str, str, str, str, int, datetime]:
         return (self.match_id, self.tour, self.surface, self.player_a_id, self.player_b_id, self.best_of, self.scheduled_at)
+
+
+@dataclass(frozen=True, slots=True)
+class EnrollmentMatch:
+    """A source-bound proof that one match was eligible for pre-start setup."""
+
+    match: LiveTennisMatch
+    source_digest: str
+    main_draw: bool
+    singles: bool
+    best_of: int
+    status: str
+    eligibility_digest: str
+
+    @classmethod
+    def create(cls, *, match: LiveTennisMatch, source_digest: str) -> "EnrollmentMatch":
+        values = cls._payload(
+            match=match, source_digest=source_digest, main_draw=True, singles=True,
+            best_of=3, status="upcoming",
+        )
+        fields = {name: value for name, value in values.items() if name != "version"}
+        return cls(eligibility_digest=digest("live_tennis_enrollment_v1", values), **fields)
+
+    @staticmethod
+    def _payload(**values: object) -> dict[str, object]:
+        return {"version": "live-tennis-enrollment-v1", **values}
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.match) is not LiveTennisMatch
+            or type(self.source_digest) is not str
+            or _SHA256.fullmatch(self.source_digest) is None
+            or self.main_draw is not True
+            or self.singles is not True
+            or type(self.best_of) is not int
+            or self.best_of != 3
+            or self.status != "upcoming"
+            or self.match.status != "upcoming"
+            or self.match.best_of != self.best_of
+        ):
+            raise ValueError("enrollment_match_invalid")
+        payload = self._payload(
+            match=self.match, source_digest=self.source_digest, main_draw=self.main_draw,
+            singles=self.singles, best_of=self.best_of, status=self.status,
+        )
+        if self.eligibility_digest != digest("live_tennis_enrollment_v1", payload):
+            raise ValueError("enrollment_match_proof_invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,9 +265,16 @@ def normalize_enrollment_match(
     payload: object,
     *,
     qualifying_policy: Callable[[Mapping[str, object]], bool] | None = None,
-) -> LiveTennisMatch | None:
-    """Normalize only a pre-start eligible ATP/WTA main-draw singles BO3 match."""
-    return _normalize_match(payload, statuses=_ENROLLMENT_STATUSES, qualifying_policy=qualifying_policy)
+) -> EnrollmentMatch | None:
+    """Return a source-bound proof for an upcoming ATP/WTA main-draw singles BO3 match."""
+    match = _normalize_match(payload, statuses=_ENROLLMENT_STATUSES, qualifying_policy=qualifying_policy)
+    if match is None:
+        return None
+    try:
+        source_digest = digest("live_tennis_enrollment_source_v1", payload)
+        return EnrollmentMatch.create(match=match, source_digest=source_digest)
+    except (TypeError, ValueError):
+        return None
 
 
 def normalize_match(
