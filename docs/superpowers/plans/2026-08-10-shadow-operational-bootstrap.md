@@ -63,7 +63,24 @@
 
 **Verify:** focused CLI/transport/capability tests, Tasks 1-3 cumulative tests, compile, CLI help, diff check. Commit.
 
-### Task 4: Enforce shared quota, workspace lock, and 300-second post-roll
+### Task 4: Collapse runtime operation to approved workspaces
+
+**Files:**
+- Modify: `inci_shadow_lab/cli.py`
+- Modify: `inci_shadow_lab/operator.py`
+- Modify: `tests/shadow_lab/test_operator_cli.py`
+- Modify: `tests/shadow_lab/test_runtime_cli.py`
+- Modify: `tests/shadow_lab/test_capability_boundary.py`
+
+**Architecture ruling:** The user's simplicity directive supersedes Task 3's compatibility branch. `collect`, `label-horizons`, and `reconcile-settlement` have one operational truth: an approved workspace. Offline training/evaluation keep explicit stores/files. Runtime activation of a trained model needs a future reviewed approval flow and is not accepted by direct `--training-result` injection.
+
+**RED:** Prove all three runtime CLI commands require `--workspace` and reject `--store`, binding/artifact, and training-result flags. Prove the three Python orchestration functions accept a workspace plus scalar runtime options/services only. Prove an invalid/tampered workspace fails before quota/network, while two valid workspaces share a safe provider root outside both. Preserve paper-only/public-Kalshi capability tests.
+
+**GREEN:** Remove runtime explicit-path parser branches, `_runtime_model_paths`, direct loader/preflight compatibility code, handler injection fallback, and match-store-derived quota rules. Runtime operator functions call `load_approved_workspace()` exactly once. Resolve the quota independently and validate its configured base and final path only against the canonical workspace root. Keep `train-*`, `evaluate`, and offline report path/store APIs unchanged.
+
+**Verify:** focused operator/runtime/capability tests, full shadow suite, compile/help/diff check. Commit and independently review before Task 5.
+
+### Task 5: Enforce shared quota, workspace lock, and 300-second post-roll
 
 **Files:**
 - Modify: `inci_shadow_lab/live_tennis_transport.py`
@@ -78,7 +95,7 @@
 
 **Verify:** focused quota/operator tests, Tasks 1-4 cumulative tests, compile, diff check. Commit.
 
-### Task 5: Finish documentation and end-to-end verification
+### Task 6: Finish documentation and end-to-end verification
 
 **Files:**
 - Modify: `docs/adaptive-shadow-lab.md`
@@ -90,4 +107,3 @@
 **GREEN:** Fix only integration defects found by the scenario. Document Cursor/shell environment injection, exact commands, required human inputs, workspace layout, global quota, post-roll, neutral bootstrap limitation, training/evaluation workflow, and explicit prohibition of real trading.
 
 **Verify:** focused end-to-end test; full `tests/shadow_lab`; 222 core tests; 58 integrity tests; focused prior/gate suites; compileall; `git diff --check`. Request independent whole-branch review and fix all high/medium findings. Commit.
-

@@ -49,7 +49,7 @@ The artifact cutoff is the approval time and must be strictly before scheduled s
 
 ## Workspace operation
 
-Existing `collect`, `label-horizons`, and `reconcile-settlement` commands gain `--workspace`. It resolves the approved manifest and exact artifacts, removing repeated path flags. Explicit legacy flags remain available for compatibility, but mixing workspace and explicit artifact inputs is rejected.
+`collect`, `label-horizons`, and `reconcile-settlement` require one `--workspace`. It resolves the approved manifest and exact artifacts. Runtime commands do not accept arbitrary stores, bindings, artifacts, or training-result paths. Training and evaluation remain offline file/store workflows. Activating a trained bundle later requires a separately reviewed workspace approval; it cannot bypass approval through a runtime flag.
 
 `doctor --workspace ...` performs no network calls and reports only readiness facts:
 
@@ -66,7 +66,7 @@ Dry-run uses the same local validation and never spends quota.
 
 ## Provider quota and locking
 
-The Live Tennis free plan permits 100 requests per UTC day. One shared quota ledger, independent of match workspace, accounts across every process and match. Its default is `${INCI_SHADOW_STATE_ROOT:-~/.local/state/inci-shadow}/live-tennis-quota`; tests inject a temporary root.
+The Live Tennis free plan permits 100 requests per UTC day. One shared quota ledger, independent of match workspace, accounts across every process and match. Its default is `${INCI_SHADOW_STATE_ROOT:-~/.local/state/inci-shadow}/live-tennis-quota`; tests inject a temporary root. The configured provider-state base and final ledger must both be disjoint from the canonical workspace root.
 
 - Transport hard limit: 100/day.
 - Collection allowance: at most 90/day across match metadata and score polls.
@@ -102,4 +102,3 @@ Tests must prove:
 - workspace manifest resolution and dry-run/doctor cross-artifact validation;
 - exact 30-second post-roll, no new actions, and final horizon evidence;
 - full shadow-lab suite plus core/integrity/capability tests.
-
