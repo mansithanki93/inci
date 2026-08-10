@@ -39,9 +39,15 @@ class OperatorServices:
     clock: Callable[[], datetime] = _now
     monotonic: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
+    quota_root: Path | None = None
 
     def __post_init__(self) -> None:
-        if not callable(self.clock) or not callable(self.monotonic) or not callable(self.sleep):
+        if (
+            not callable(self.clock)
+            or not callable(self.monotonic)
+            or not callable(self.sleep)
+            or (self.quota_root is not None and not isinstance(self.quota_root, Path))
+        ):
             raise ValueError("operator_services_invalid")
 
 
@@ -87,7 +93,9 @@ def _loaded_files(
         if adaptive_path is not None or trade_path is not None:
             raise ValueError("model_artifact_inputs_conflict")
         result = load_training_result(training_result_path)
-        return binding, prematch, result.artifacts.adaptive, result.artifacts.trade_value
+        adaptive, trade = result.artifacts.adaptive, result.artifacts.trade_value
+        _validate_runtime_bundle(binding, prematch, adaptive, trade)
+        return binding, prematch, adaptive, trade
     if adaptive_path is None or trade_path is None:
         raise ValueError("model_artifacts_missing")
     adaptive = load_adaptive_artifact(adaptive_path)
@@ -98,7 +106,61 @@ def _loaded_files(
         raise ValueError("trained_model_bundle_required")
     if adaptive.cutoff != trade.cutoff:
         raise ValueError("bootstrap_model_pair_mismatch")
+    _validate_runtime_bundle(binding, prematch, adaptive, trade)
     return binding, prematch, adaptive, trade
+
+
+def _validate_runtime_bundle(
+    binding: object,
+    prematch: object,
+    adaptive: object,
+    trade: object,
+) -> None:
+    """Prove local artifact coherence before any transport object or state writer opens."""
+    from .contracts import Binding
+    from .prematch import PrematchArtifact, predict_prematch
+    from .adaptive import AdaptiveArtifact
+    from .training import TradeValueArtifact
+    from .runtime import ShadowRuntime
+
+    if (
+        type(binding) is not Binding
+        or type(prematch) is not PrematchArtifact
+        or type(adaptive) is not AdaptiveArtifact
+        or type(trade) is not TradeValueArtifact
+    ):
+        raise ValueError("runtime_artifact_bundle_invalid")
+    try:
+        ShadowRuntime._validate_artifacts(prematch, adaptive, trade)
+    except ValueError as error:
+        raise ValueError("runtime_artifact_bundle_invalid") from error
+    if (
+        binding.provider_id_namespace != "livetennisapi:v1"
+        or binding.model_id_namespace != prematch.id_namespace
+        or adaptive.training_kind != trade.training_kind
+    ):
+        raise ValueError("runtime_artifact_bundle_mismatch")
+    if any(
+        artifact.cutoff >= binding.scheduled_at
+        for artifact in (prematch, adaptive, trade)
+    ):
+        raise ValueError("runtime_artifact_cutoff_not_prestart")
+    try:
+        predict_prematch(
+            prematch,
+            match_start=binding.scheduled_at,
+            tour=binding.tour,
+            surface=binding.surface,
+            player_a_id=binding.model_player_a_id,
+            player_b_id=binding.model_player_b_id,
+        )
+    except ValueError as error:
+        raise ValueError("runtime_prematch_scope_invalid") from error
+
+
+def _quota_ledger_root(store_root: Path, services: OperatorServices) -> Path:
+    """Keep provider quota state outside a caller's durable match state by default."""
+    return services.quota_root if services.quota_root is not None else store_root.parent / "quota"
 
 
 def _book_pair(kalshi: object, binding: object) -> tuple[object, object]:
@@ -299,23 +361,24 @@ def doctor_status(*, workspace: Path | str | None) -> str:
     if workspace is None:
         workspace_status = "not-requested"
     else:
-        from .match_setup import _workspace_entries, load_approved_workspace
+        from .match_setup import (
+            _workspace_entries,
+            _workspace_root,
+            load_approved_workspace,
+        )
         from .operator_io import load_match_proposal
 
-        root = Path(workspace)
-        if (root / "current-approval.json").exists():
-            try:
+        try:
+            root = _workspace_root(workspace)
+            if (root / "current-approval.json").exists():
                 load_approved_workspace(root)
                 workspace_status = "approved"
-            except ValueError:
-                workspace_status = "invalid"
-        else:
-            try:
+            else:
                 _workspace_entries(root, approved=False)
                 load_match_proposal(root / "proposal.json")
                 workspace_status = "prepared"
-            except ValueError:
-                workspace_status = "invalid"
+        except ValueError:
+            workspace_status = "invalid"
     return (
         f"live_tennis_api_key={key_status}; kalshi_public=credential-blind; "
         f"workspace={workspace_status}"
@@ -350,7 +413,8 @@ def collect(
         training_result_path=training_result_path,
     )
     with LiveTennisTransport(
-        session=services.live_session, ledger_root=store_root / "quota",
+        session=services.live_session,
+        ledger_root=_quota_ledger_root(store_root, services),
         clock=services.clock,
     ) as live, KalshiPublicTransport(
         session=services.kalshi_session, clock=services.clock,
@@ -486,7 +550,8 @@ def reconcile_settlement(
         training_result_path=training_result_path,
     )
     with LiveTennisTransport(
-        session=services.live_session, ledger_root=store_root / "quota",
+        session=services.live_session,
+        ledger_root=_quota_ledger_root(store_root, services),
         clock=services.clock,
     ) as live, KalshiPublicTransport(
         session=services.kalshi_session, clock=services.clock,

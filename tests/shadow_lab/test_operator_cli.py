@@ -20,7 +20,7 @@ UTC = timezone.utc
 START = datetime(2026, 8, 7, 12, tzinfo=UTC)
 
 
-def binding() -> Binding:
+def binding(*, scheduled_at: datetime = START) -> Binding:
     return Binding.create(
         provider_id_namespace="livetennisapi:v1",
         match_id="match-1",
@@ -33,7 +33,7 @@ def binding() -> Binding:
         model_player_b_id="b",
         tour="ATP",
         surface="HARD",
-        scheduled_at=START,
+        scheduled_at=scheduled_at,
         event_ticker="EVENT-1",
         player_a_ticker="A-YES",
         player_b_ticker="B-YES",
@@ -552,6 +552,21 @@ class RealOperatorCommandTests(unittest.TestCase):
             self.assertEqual((live.urls, kalshi.urls), before_calls)
             self.assertIn("workspace=invalid", output.getvalue())
 
+    def test_doctor_rejects_a_symlinked_prepared_workspace_without_opening_a_transport(self) -> None:
+        """A symlinked workspace must not be reported ready when approval would refuse it."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            prepared = parent / "prepared"
+            _proposal, live, kalshi = _prepared_workspace(prepared)
+            alias = parent / "prepared-alias"
+            alias.symlink_to(prepared, target_is_directory=True)
+            before_calls = (list(live.urls), list(kalshi.urls))
+            output = StringIO()
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "doctor-secret-value"}, clear=True):
+                self.assertEqual(main(["doctor", "--workspace", str(alias)], stdout=output), 0)
+            self.assertEqual((live.urls, kalshi.urls), before_calls)
+            self.assertIn("workspace=invalid", output.getvalue())
+
     def test_prepare_match_dry_run_normalizes_identifiers_like_the_real_command(self) -> None:
         """A dry-run success must guarantee the same duplicate-ID rejection before provider I/O."""
         with tempfile.TemporaryDirectory() as directory:
@@ -602,6 +617,107 @@ class RealOperatorCommandTests(unittest.TestCase):
                 ], stdout=StringIO(), services=OperatorServices(
                     live_session=_RouteSession([]), kalshi_session=_RouteSession([]),
                 ))
+
+    def test_workspace_collection_keeps_approved_generation_canonical_and_uses_a_sibling_quota_ledger(self) -> None:
+        """Quota accounting inside an approval generation would make its own manifest unloadable."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            _approved_workspace(workspace)
+            timer = _Time()
+            collection = OperatorServices(
+                live_session=_RouteSession([
+                    match_payload(),
+                    {
+                        "timestamp": "2026-08-07T12:00:00Z", "sets": [0, 0],
+                        "games": [[0], [0]], "points": ["0", "0"], "server": 1,
+                        "is_tiebreak": False,
+                    },
+                    {
+                        "timestamp": "2026-08-07T12:00:30Z", "sets": [0, 0],
+                        "games": [[0], [0]], "points": ["15", "0"], "server": 1,
+                        "is_tiebreak": False,
+                    },
+                ]),
+                kalshi_session=_RouteSession([
+                    _book_payload(), _book_payload(),
+                    _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+                    _book_payload(), _book_payload(),
+                    _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+                    _book_payload(), _book_payload(),
+                ]),
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                self.assertEqual(main([
+                    "collect", "--workspace", str(workspace), "--poll-count", "2",
+                    "--latency-ms", "1000",
+                ], stdout=StringIO(), services=collection), 0)
+
+            approved = load_approved_workspace(workspace)
+            self.assertFalse((approved.generation_root / "quota").exists())
+            self.assertFalse((approved.state_root / "quota").exists())
+            self.assertTrue((workspace.parent / ".inci-shadow-live-tennis-quota").is_dir())
+            doctor = StringIO()
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                self.assertEqual(main(["doctor", "--workspace", str(workspace)], stdout=doctor), 0)
+            self.assertIn("workspace=approved", doctor.getvalue())
+
+            label = OperatorServices(
+                live_session=_RouteSession([]),
+                kalshi_session=_RouteSession([
+                    _book_payload(), _book_payload(),
+                    _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+                ]),
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            self.assertEqual(main([
+                "label-horizons", "--workspace", str(workspace), "--latency-ms", "1000",
+            ], stdout=StringIO(), services=label), 0)
+            settlement = OperatorServices(
+                live_session=_RouteSession([_completed_payload()]),
+                kalshi_session=_RouteSession([
+                    _market_payload("A-YES", result="yes", value="1.0000"),
+                    _market_payload("B-YES", result="no", value="0.0000"),
+                ]),
+                clock=timer.clock, monotonic=timer.monotonic, sleep=timer.sleep,
+            )
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                self.assertEqual(main([
+                    "reconcile-settlement", "--workspace", str(workspace), "--latency-ms", "1000",
+                ], stdout=StringIO(), services=settlement), 0)
+            self.assertEqual(load_approved_workspace(workspace).root, workspace)
+
+    def test_cross_scope_prematch_artifact_fails_before_any_provider_or_public_market_request(self) -> None:
+        """A local player/surface mismatch must not consume a quota attempt or any public GET."""
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.operator_io import write_operator_json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binding_path, prematch_path, adaptive_path, trade_path = _operator_files(root)
+            write_operator_json(prematch_path, bootstrap_artifact(
+                cutoff=START - timedelta(days=2),
+                supported_players=(("ATP", "a"), ("ATP", "other")),
+                supported_surfaces=("CLAY",),
+            ))
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            quota = root / "quota-ledger"
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "runtime_prematch_scope_invalid"):
+                    main([
+                        "collect", "--store", str(root / "state"),
+                        "--binding", str(binding_path),
+                        "--prematch-artifact", str(prematch_path),
+                        "--adaptive-artifact", str(adaptive_path),
+                        "--trade-artifact", str(trade_path), "--poll-count", "1",
+                    ], stdout=StringIO(), services=OperatorServices(
+                        live_session=live, kalshi_session=kalshi, quota_root=quota,
+                    ))
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+            self.assertFalse(quota.exists())
 
     def test_cross_artifact_mismatch_fails_before_the_provider_or_public_market_requests(self) -> None:
         """A mismatched model pair must not spend a provider request before local validation fails."""
@@ -1222,7 +1338,7 @@ class RealOperatorCommandTests(unittest.TestCase):
             binding_path = root / "binding.json"
             adaptive_path = root / "trained-adaptive.json"
             trade_path = root / "trained-trade.json"
-            write_operator_json(binding_path, binding())
+            write_operator_json(binding_path, binding(scheduled_at=START + timedelta(days=4)))
             write_operator_json(adaptive_path, result.artifacts.adaptive)
             write_operator_json(trade_path, result.artifacts.trade_value)
             from inci_shadow_lab.operator import _loaded_files

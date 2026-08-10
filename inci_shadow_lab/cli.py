@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 from collections.abc import Callable, Mapping
 from typing import Sequence, TextIO
@@ -158,8 +159,9 @@ def _collect_command(args: argparse.Namespace, services: object | None) -> str:
         _parser().error("collect requires --poll-count between 1 and 89")
     (
         root, binding_path, prematch_path, adaptive_path, trade_path,
-        training_result_path,
+        training_result_path, suggested_quota_root,
     ) = _runtime_inputs(args)
+    dependencies = _with_runtime_quota_root(dependencies, suggested_quota_root)
     observations, opportunities = collect(
         store_root=root,
         binding_path=binding_path,
@@ -181,8 +183,9 @@ def _post_collection_command(args: argparse.Namespace, services: object | None) 
     dependencies = OperatorServices() if services is None else services
     (
         root, binding_path, prematch_path, adaptive_path, trade_path,
-        training_result_path,
+        training_result_path, suggested_quota_root,
     ) = _runtime_inputs(args)
+    dependencies = _with_runtime_quota_root(dependencies, suggested_quota_root)
     inputs = {
         "store_root": root,
         "binding_path": binding_path,
@@ -219,7 +222,7 @@ def _runtime_model_paths(args: argparse.Namespace) -> tuple[Path | None, Path | 
 
 def _runtime_inputs(
     args: argparse.Namespace,
-) -> tuple[Path, Path, Path, Path | None, Path | None, Path | None]:
+) -> tuple[Path, Path, Path, Path | None, Path | None, Path | None, Path | None]:
     """Resolve either one immutable approved workspace or the legacy explicit paths."""
     workspace = getattr(args, "workspace", None)
     if workspace is not None:
@@ -246,6 +249,7 @@ def _runtime_inputs(
             approved.generation_root / manifest.adaptive_path,
             approved.generation_root / manifest.trade_path,
             None,
+            approved.root.parent / ".inci-shadow-live-tennis-quota",
         )
     adaptive_path, trade_path, training_result_path = _runtime_model_paths(args)
     return (
@@ -255,7 +259,24 @@ def _runtime_inputs(
         adaptive_path,
         trade_path,
         training_result_path,
+        None,
     )
+
+
+def _with_runtime_quota_root(
+    services: object,
+    suggested_quota_root: Path | None,
+) -> object:
+    """Use the configured ledger when supplied, otherwise keep workspace quota sibling-local."""
+    from .operator import OperatorServices
+
+    if (
+        type(services) is OperatorServices
+        and services.quota_root is None
+        and suggested_quota_root is not None
+    ):
+        return replace(services, quota_root=suggested_quota_root)
+    return services
 
 
 def _prepare_match_command(args: argparse.Namespace, services: object | None) -> str:
@@ -398,7 +419,7 @@ def _dry_run_command(args: argparse.Namespace, root: Path | None) -> str:
         )
         from .operator import _loaded_files
 
-        _state_root, binding, prematch, adaptive, trade, result = _runtime_inputs(args)
+        _state_root, binding, prematch, adaptive, trade, result, _quota_root = _runtime_inputs(args)
         _loaded_files(
             binding,
             prematch,
