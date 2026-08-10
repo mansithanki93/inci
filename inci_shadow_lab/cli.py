@@ -19,6 +19,7 @@ COMMANDS = (
 )
 RUNTIME_COMMANDS = frozenset({"collect", "label-horizons", "reconcile-settlement"})
 NO_EDGE_CLAIM = "NO_EDGE_CLAIM"
+SAFETY_STATUS = f"{NO_EDGE_CLAIM}; paper-only"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -53,7 +54,9 @@ def _parser() -> argparse.ArgumentParser:
 
                 child.add_argument(
                     "--poll-count", dest="poll_count", type=int,
-                    default=COLLECTION_DAILY_ALLOWANCE - 1,
+                    # Same-day prepare consumes one collection-budget call;
+                    # collect then spends one metadata call before score polls.
+                    default=COLLECTION_DAILY_ALLOWANCE - 2,
                 )
                 child.add_argument(
                     "--post-roll-seconds", dest="post_roll_seconds", type=int,
@@ -448,30 +451,30 @@ def main(
     if args.dry_run:
         root = Path(args.store) if getattr(args, "store", None) is not None else None
         detail = _dry_run_command(args, root, services)
-        print(f"{args.command}: {NO_EDGE_CLAIM}; {detail}; dry-run uses no network or order capability", file=output)
+        print(f"{args.command}: {SAFETY_STATUS}; {detail}; dry-run uses no network or order capability", file=output)
         return 0
     if args.command == "prepare-match":
         print(
-            f"prepare-match: {NO_EDGE_CLAIM}; {_prepare_match_command(args, services)}",
+            f"prepare-match: {SAFETY_STATUS}; {_prepare_match_command(args, services)}",
             file=output,
         )
         return 0
     if args.command == "approve-match":
         print(
-            f"approve-match: {NO_EDGE_CLAIM}; {_approve_match_command(args)}",
+            f"approve-match: {SAFETY_STATUS}; {_approve_match_command(args)}",
             file=output,
         )
         return 0
     if args.command == "doctor":
-        print(f"doctor: {NO_EDGE_CLAIM}; {_doctor_command(args)}", file=output)
+        print(f"doctor: {SAFETY_STATUS}; {_doctor_command(args)}", file=output)
         return 0
     if args.command == "report" and args.evaluation_report:
-        print(f"report: {NO_EDGE_CLAIM}; {_evaluation_report(args.evaluation_report)}", file=output)
+        print(f"report: {SAFETY_STATUS}; {_evaluation_report(args.evaluation_report)}", file=output)
         return 0
     if args.command == "report":
         root = Path(_required(args, "store"))
         summary = ReplayVerifier(root).verify()
-        print(f"report: {NO_EDGE_CLAIM}; replay transitions={summary.transition_count}", file=output)
+        print(f"report: {SAFETY_STATUS}; replay transitions={summary.transition_count}", file=output)
         return 0
     if args.command == "validate-binding":
         detail = _validate_binding_command(args)
@@ -489,5 +492,5 @@ def main(
         detail = _evaluate_command(args, root, services)
     else:
         _parser().error(f"unsupported command: {args.command}")
-    print(f"{args.command}: {NO_EDGE_CLAIM}; {detail}", file=output)
+    print(f"{args.command}: {SAFETY_STATUS}; {detail}", file=output)
     return 0

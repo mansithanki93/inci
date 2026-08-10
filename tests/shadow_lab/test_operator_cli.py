@@ -1447,12 +1447,12 @@ class RealOperatorCommandTests(unittest.TestCase):
             self.assertEqual(tuple(row["kind"] for row in transitions), ("gap",))
             self.assertEqual(actions, ())
 
-    def test_real_collect_defaults_to_the_useful_free_plan_session(self) -> None:
-        """The default uses every non-reserved FREE call instead of one baseline poll."""
+    def test_real_collect_defaults_to_the_same_day_prepare_budget(self) -> None:
+        """Prepare plus metadata plus default polls must fit the 90-call allowance."""
         from inci_shadow_lab.cli import _parser
 
         args = _parser().parse_args(["collect", "--workspace", "unused"])
-        self.assertEqual(args.poll_count, 89)
+        self.assertEqual(args.poll_count, 88)
         self.assertEqual(args.post_roll_seconds, 300)
 
     def test_label_horizons_fetches_public_books_and_persists_due_labels(self) -> None:

@@ -1,248 +1,303 @@
 # Adaptive Tennis Shadow Lab
 
-The adaptive shadow lab is an isolated, paper-only research system for ATP/WTA
-singles best-of-three matches. It observes trustworthy score changes and
-simulates three independent choices—buy Player A, buy Player B, and wait—without
-creating, cancelling, or reconciling a real order.
+The shadow lab is a paper-only research workflow for one exact ATP/WTA
+main-draw singles best-of-three match. It observes Live Tennis scores and public
+Kalshi books, then simulates `BUY_A`, `BUY_B`, and `WAIT`. It cannot create,
+cancel, or reconcile a real order.
 
-Every bootstrap artifact is marked `NO_EDGE_CLAIM`. That means the plumbing is
-ready to collect evidence, but it does not yet claim that a trade is worth
-taking. A trained model earns that status only through future, completed matches
-and a one-time evaluation on matches it did not train or tune on.
+Every bootstrap proposal, manifest, model artifact, and command status is
+marked `NO_EDGE_CLAIM`; artifacts also carry `edge_claim=false`. Bootstrap
+readiness proves only that the evidence pipeline works. It is not an expert
+opinion, a trade recommendation, or evidence of profitability.
 
-## Safety boundary
+## Safety and credentials
 
-`inci_shadow_lab` cannot import the legacy executor, authenticated Kalshi
-client, safety/reconciliation modules, order journals, or P&L ledger. Its only
-network capabilities are:
+The package has two narrow network capabilities:
 
-- Live Tennis: authenticated GET for one match and its current score;
-- Kalshi: unauthenticated public GET for one market and its order book.
+- Live Tennis: authenticated GET for one exact match and its score;
+- Kalshi: unauthenticated GET for one exact market or its public order book.
 
-The paper broker has no network reference. It consumes captured books and
-simulates a delayed IOC fill against visible ask depth. There is no command,
-flag, environment variable, or injected credential that enables real orders.
-An automated AST/import inventory test enforces this boundary.
+There is no authenticated Kalshi client, portfolio route, order route, mode
+switch, or credential that can enable real trading. Ambient `KALSHI_*`
+variables are ignored. The paper broker receives captured books, never a
+network session.
 
-## Scope and required evidence
+Cursor or the launching shell must inject the Live Tennis key. The repository
+does not load `.env`, Keychain, or another credential file, and no CLI flag
+accepts a key. `.env.example` is a rejected placeholder, not configuration.
 
-Enrollment fails closed unless a reviewed binding proves:
-
-- ATP or WTA main-tour singles;
-- explicit best-of-three format;
-- stable provider match and player identifiers;
-- one Kalshi Event plus the Player A YES and Player B YES tickers;
-- normalized player identities reviewed by the operator.
-
-Create it from a reviewed binding-spec JSON with exactly these fields:
-`provider_id_namespace`, `match_id`, both provider player IDs and names,
-`model_id_namespace`, both model player IDs, `tour`, `surface`, `scheduled_at`,
-`event_ticker`, both player tickers, `reviewed_at`, and `reviewed_by`. The
-command derives and validates the immutable record and review digest; the
-runtime never guesses a binding from fuzzy names.
-
-## Provider setup and quota
-
-Set one of these variables in the runtime environment; never put its value in
-Git, a binding, a report, or the state store:
+For a shell:
 
 ```bash
-export LIVETENNISAPI_KEY="..."
-# accepted compatibility name:
-export LIVETENNIS_API_KEY="..."
+export LIVETENNISAPI_KEY="<real value supplied outside Git>"
+# Compatibility fallback, used only when the primary name is absent:
+# export LIVETENNIS_API_KEY="<real value supplied outside Git>"
 ```
 
-The collector polls at fixed monotonic deadlines every 30 seconds. It reserves
-each request durably before dispatch and stops at 90 requests per UTC day. The
-current FREE allowance is 100 requests/day, so 10 calls remain reserved for
-discovery and recovery. After the required match-metadata lookup, a collection
-run can make at most 89 score polls—about 44.5 minutes at this cadence.
-Restarting the process does not reset the ledger.
+For Cursor, configure `LIVETENNISAPI_KEY` in the environment that launches the
+agent or command. `.cursor/environment.json` installs the pinned runtime but
+does not hold the secret. Missing, empty, and obvious placeholder values fail
+before a provider request. Never paste a key into this repository, a workspace,
+an issue, or command output.
 
-The shared quota ledger lives in one owner-only provider-state directory
-(`0700`) and file (`0600`). Transports are process-local: a child created by
-`fork` must construct its own transport rather than use an inherited instance.
-The ledger lock coordinates cooperative processes running as that same owner.
-Retained descriptors protect an active transport from pathname replacement,
-but deletion or replacement of the entire private provider-state root by its
-owner between independent transport lifecycles is outside this local trust
-boundary.
-
-The free endpoint is a scoreboard snapshot, not a guaranteed atomic point
-stream. Only an adjacent, unambiguous legal score transition produces an
-opportunity. Duplicates, skipped points, corrections, clock regressions, and
-impossible states are retained as evidence but never assigned a fabricated
-point winner.
-
-## Commands
-
-Use the CPython 3.14 environment pinned for this repository. The first command
-creates neutral adaptive and trade artifacts; both are explicitly
-`NO_EDGE_CLAIM`:
+Use the repository-local CPython 3.14 environment:
 
 ```bash
-PY=/Users/mthanki/.venvs/inci-expert-py314/bin/python
-STATE=/absolute/path/to/one-match-state
-ARTIFACTS=/absolute/path/to/artifacts
-
-$PY -m inci_shadow_lab init-store \
-  --store "$STATE" \
-  --bootstrap-cutoff 2026-08-01T00:00:00Z \
-  --artifact-dir "$ARTIFACTS"
+bash .cursor/install.sh
+PY=.venv/bin/python
 ```
 
-Create and validate the reviewed binding against a previously captured Live
-Tennis match JSON, then train the prematch artifact from the strict historical
-CSV:
+## Human inputs
+
+Before preparation, obtain and verify these exact values; the lab never fuzzy
+matches names or infers contract orientation:
+
+- Live Tennis match ID;
+- model player ID corresponding to provider Player A;
+- model player ID corresponding to provider Player B;
+- Kalshi YES ticker corresponding to Player A;
+- Kalshi YES ticker corresponding to Player B;
+- an absolute workspace path outside Git.
+
+The provider record must explicitly establish ATP/WTA main-draw singles,
+best-of-three, hard/clay/grass, a scheduled start, and `upcoming` status. The
+two public Kalshi markets must be distinct sides of one Event.
+
+## Exact operator flow
+
+Set non-secret shell variables for the reviewed identities:
 
 ```bash
-$PY -m inci_shadow_lab validate-binding \
-  --store "$STATE" --binding binding.json \
-  --binding-spec binding-spec.json --match-json match.json
-
-$PY -m inci_shadow_lab train-prematch \
-  --store "$STATE" --csv history.csv \
-  --cutoff 2026-08-01T00:00:00Z --output prematch.json
+WORKSPACE=/absolute/path/to/matches/provider-match-id
+MATCH_ID=provider-match-id
+MODEL_A_ID=exact-model-player-a-id
+MODEL_B_ID=exact-model-player-b-id
+PLAYER_A_TICKER=EXACT-PLAYER-A-YES-TICKER
+PLAYER_B_TICKER=EXACT-PLAYER-B-YES-TICKER
 ```
 
-Run the same collection command once with `--dry-run`, then without it. A dry
-run requires and validates the real files, digests, configuration, and provider
-key, but makes no network request and writes no state:
+### 1. Prepare
+
+Preparation fetches one exact provider match and exactly the two requested
+public markets. It writes only `proposal.json` and prints its digest.
+
+```bash
+$PY -m inci_shadow_lab prepare-match \
+  --workspace "$WORKSPACE" \
+  --match-id "$MATCH_ID" \
+  --model-player-a-id "$MODEL_A_ID" \
+  --model-player-b-id "$MODEL_B_ID" \
+  --player-a-ticker "$PLAYER_A_TICKER" \
+  --player-b-ticker "$PLAYER_B_TICKER"
+```
+
+Inspect `$WORKSPACE/proposal.json`. Confirm the scheduled start, tour, surface,
+provider Player A/B order, model-ID mapping, both tickers, shared Event ticker,
+paper mode, and `NO_EDGE_CLAIM`. If any value is wrong, do not approve; create a
+new empty workspace and prepare again.
+
+### 2. Approve
+
+Copy the printed proposal digest exactly. Supply a reviewer identity and an
+actual UTC review timestamp strictly before the scheduled start:
+
+```bash
+PROPOSAL_DIGEST=64-character-digest-from-prepare
+REVIEWED_BY=operator-identity
+REVIEWED_AT=2026-08-10T18:30:00Z
+
+$PY -m inci_shadow_lab approve-match \
+  --workspace "$WORKSPACE" \
+  --proposal-digest "$PROPOSAL_DIGEST" \
+  --reviewed-by "$REVIEWED_BY" \
+  --reviewed-at "$REVIEWED_AT"
+```
+
+Approval is local and atomic: it makes no provider or Kalshi request. An
+identical retry is idempotent; a conflicting retry fails closed.
+
+### 3. Check readiness
+
+`doctor` is local, makes no network request, and never prints the key:
+
+```bash
+$PY -m inci_shadow_lab doctor --workspace "$WORKSPACE"
+```
+
+Proceed only when it reports `live_tennis_api_key=configured`,
+`kalshi_public=credential-blind`, and `workspace=approved`. A useful preflight
+also validates the exact runtime inputs without spending quota or writing state:
 
 ```bash
 $PY -m inci_shadow_lab collect \
-  --store "$STATE" --binding binding.json \
-  --prematch-artifact prematch.json \
-  --adaptive-artifact "$ARTIFACTS/bootstrap-adaptive.json" \
-  --trade-artifact "$ARTIFACTS/bootstrap-trade.json" \
-  --poll-count 89 --latency-ms 500 --max-staleness-ms 5000 \
+  --workspace "$WORKSPACE" \
+  --poll-count 88 \
+  --latency-ms 500 \
+  --max-staleness-ms 5000 \
+  --post-roll-seconds 300 \
   --dry-run
-
-$PY -m inci_shadow_lab collect \
-  --store "$STATE" --binding binding.json \
-  --prematch-artifact prematch.json \
-  --adaptive-artifact "$ARTIFACTS/bootstrap-adaptive.json" \
-  --trade-artifact "$ARTIFACTS/bootstrap-trade.json" \
-  --poll-count 89 --latency-ms 500 --max-staleness-ms 5000
 ```
 
-The collector automatically finalizes any due 30/60/300-second labels. These
-commands safely catch up from durable public-book evidence and later reconcile
-the provider terminal with the authoritative Kalshi sibling pair:
+### 4. Collect and post-roll
+
+Start collection only for the approved exact match:
 
 ```bash
-$PY -m inci_shadow_lab label-horizons \
-  --store "$STATE" --binding binding.json \
-  --prematch-artifact prematch.json \
-  --adaptive-artifact "$ARTIFACTS/bootstrap-adaptive.json" \
-  --trade-artifact "$ARTIFACTS/bootstrap-trade.json"
-
-$PY -m inci_shadow_lab reconcile-settlement \
-  --store "$STATE" --binding binding.json \
-  --prematch-artifact prematch.json \
-  --adaptive-artifact "$ARTIFACTS/bootstrap-adaptive.json" \
-  --trade-artifact "$ARTIFACTS/bootstrap-trade.json"
+$PY -m inci_shadow_lab collect \
+  --workspace "$WORKSPACE" \
+  --poll-count 88 \
+  --latency-ms 500 \
+  --max-staleness-ms 5000 \
+  --post-roll-seconds 300
 ```
 
-A pending, disputed, or contradictory Kalshi pair does not emit a provisional
-P&L label. The provider terminal is retained and the match is locked; rerun the
-same settlement command later. Only one mutually consistent finalized sibling
-pair completes settlement and makes the match trainable.
+Score polls use fixed monotonic deadlines every 30 seconds. Only an adjacent legal
+score transition creates the simultaneous `BUY_A`, `BUY_B`, and `WAIT` paper
+actions. Duplicates, skipped points, corrections, and untrustworthy timestamps
+remain non-actionable evidence.
 
-After enough independently completed match stores exist, either training alias
-runs one coupled adaptive-plus-trade training job and publishes one coherent
-result bundle:
+After the last score poll, the default 300-second post-roll makes no Live
+Tennis request and creates no action. It captures only public books and market
+lifecycle at 30-second deadlines through +300 seconds so the final paper
+horizon can be labeled. `--post-roll-seconds` must be zero or a non-negative
+multiple of 30. Keep 300 unless deliberately diagnosing an interrupted run.
+
+If post-roll was interrupted, this public-only command can catch up due labels:
+
+```bash
+$PY -m inci_shadow_lab label-horizons --workspace "$WORKSPACE"
+```
+
+### 5. Record terminal evidence and settlement
+
+After Live Tennis reports the match completed, run:
+
+```bash
+$PY -m inci_shadow_lab reconcile-settlement --workspace "$WORKSPACE"
+```
+
+The command first durably records the provider terminal, which prevents later
+paper decisions. It then reads the two public Kalshi markets. Only one mutually
+consistent finalized sibling pair produces authoritative settlement labels.
+Pending, disputed, amended, void, contradictory, or unavailable outcomes stay
+unresolved; rerun the same command later.
+
+### 6. Replay, build rows, train, and evaluate
+
+Resolve the immutable approved state path from the workspace layout below, then
+verify it before using any row:
+
+```bash
+MANIFEST_DIGEST=64-character-digest-from-approve
+MATCH_STATE="$WORKSPACE/approvals/$MANIFEST_DIGEST/state"
+$PY -m inci_shadow_lab report --store "$MATCH_STATE"
+```
+
+Training aliases replay every supplied match store and build causal adaptive
+and trade rows internally. They publish one coupled adaptive/trade result; they
+require enough independent completed matches, not merely many rows from one
+match:
 
 ```bash
 $PY -m inci_shadow_lab train-adaptive \
   --store /absolute/path/to/model-ledger \
-  --match-store /absolute/path/to/match-1 \
-  --match-store /absolute/path/to/match-2 \
-  --output training-result.json \
-  --min-train-matches 30 --validation-matches 10 --test-matches 10
+  --match-store /absolute/path/to/match-01-state \
+  --match-store /absolute/path/to/match-02-state \
+  --output /absolute/path/to/training-result.json \
+  --min-train-matches 30 \
+  --validation-matches 10 \
+  --test-matches 10
 ```
 
-For later collection, replace both standalone bootstrap artifact arguments with
-`--training-result training-result.json`. Standalone trained adaptive/trade
-files are rejected so mismatched heads cannot be combined.
+The default split is chronological and grouped by whole match. Parameters are
+frozen within each match and retrained only between completed matches. A
+training result cannot be injected into `collect`; activating trained models
+requires a future reviewed workspace-approval flow.
 
-Enroll future matches before they start, then evaluate that exact frozen cohort
-once after every enrolled match store is complete:
+Commit the future evaluation identities before their starts, then evaluate the
+frozen bundle once after every enrolled match is authoritative:
 
 ```bash
 $PY -m inci_shadow_lab evaluate \
-  --store /absolute/path/to/evaluation-ledger --enroll \
-  --training-result training-result.json --prematch-artifact prematch.json \
-  --future-matches-json future.json --cohort-plan cohort.json
+  --store /absolute/path/to/evaluation-ledger \
+  --enroll \
+  --training-result /absolute/path/to/training-result.json \
+  --prematch-artifact /absolute/path/to/prematch.json \
+  --future-matches-json /absolute/path/to/future.json \
+  --cohort-plan /absolute/path/to/cohort.json
 
 $PY -m inci_shadow_lab evaluate \
   --store /absolute/path/to/evaluation-ledger \
-  --training-result training-result.json --cohort-plan cohort.json \
-  --match-store /absolute/path/to/future-match-1 \
-  --output evaluation-report.json
+  --training-result /absolute/path/to/training-result.json \
+  --cohort-plan /absolute/path/to/cohort.json \
+  --match-store /absolute/path/to/future-match-state \
+  --output /absolute/path/to/evaluation-report.json
 
 $PY -m inci_shadow_lab report \
   --store /absolute/path/to/evaluation-ledger \
-  --evaluation-report evaluation-report.json
+  --evaluation-report /absolute/path/to/evaluation-report.json
 ```
 
-`future.json` is an array of exact identities such as
-`[{"match_id":"provider-match-id","started_at":"2026-08-10T12:00:00Z"}]`.
-Use `$PY -m inci_shadow_lab COMMAND --help` for optional tuning arguments.
-Secrets are read only by the narrow Live Tennis GET transport.
+`future.json` is an array of exact identities, for example
+`[{"match_id":"provider-match-id","started_at":"2026-08-10T20:00:00Z"}]`.
 
-## What is recorded
+## Workspace and global state
 
-The state directory contains append-only, fsynced canonical JSONL streams for:
+One approved workspace has this canonical shape; do not hand-edit it:
 
-- raw provider snapshots and public market books;
-- normalized transitions and non-actionable gaps;
-- BUY_A, BUY_B, and WAIT actions and simulated fills;
-- 30-, 60-, and 300-second liquidation labels;
-- authoritative settlement revisions and labels;
-- reviewed bindings, runtime configuration, manifests, and terminals;
-- model artifacts, partitions, training runs, and one-time test reports.
+```text
+match-workspace/
+├── proposal.json
+├── current-approval.json
+└── approvals/
+    └── <manifest-digest>/
+        ├── binding.json
+        ├── run-manifest.json
+        ├── artifacts/
+        │   ├── bootstrap-prematch.json
+        │   ├── bootstrap-adaptive.json
+        │   └── bootstrap-trade.json
+        └── state/
+            ├── identity.json
+            ├── raw/
+            └── derived/
+```
 
-Every derived record points back to immutable source evidence. `replay`
-recomputes transitions, predictions, fills, fees, and labels and fails closed on
-a mismatch. Do not hand-edit the store.
+Each derived record links to immutable raw evidence. `ReplayVerifier`
+recomputes transitions, predictions, fills, fees, horizon labels, and
+settlement labels and fails closed on a mismatch. The active generation is
+selected atomically by `current-approval.json`. A non-blocking lock beside the
+workspace prevents concurrent mutating commands.
 
-## Learning workflow
+Live Tennis quota is global across workspaces and cooperative processes. Its
+default location is:
 
-1. Train and freeze the surface-aware ATP/WTA prematch model using only records
-   whose as-of time predates the match.
-2. Start a match with prematch, adaptive, and trade-value artifact digests
-   pinned in its manifest. Parameters never change during that match.
-3. On each trustworthy score change, update match-local state and simulate all
-   three actions. The model measures server, break advantage, deciding set,
-   pressure, recent residuals, elapsed-play fatigue proxies, and surprise.
-4. Label executable paper P&L after 30 seconds, 60 seconds, five minutes, and
-   authoritative settlement using captured depth, latency, and fees.
-5. Retrain only between completed matches. Split data chronologically by whole
-   match into train, validation, and untouched test groups.
-6. Evaluate the frozen version once on the held-out test group. Report sample
-   count and independent match count, calibration, coverage, fee-inclusive P&L,
-   drawdown, and match-cluster confidence intervals.
+```text
+${INCI_SHADOW_STATE_ROOT:-~/.local/state/inci-shadow}/live-tennis-quota
+```
 
-The conservation observation—whether a deciding-set leader can lose low-pressure
-return points without materially worsening the outlook—is a signed interaction
-whose coefficient is learned. It is not treated as a fact, and the report shows
-its held-out slice even if the effect is zero or opposite.
+The FREE limit is 100 requests/day per UTC day. The collection cap is 90 requests,
+reserving calls 91–100 for terminal/recovery work. The canonical same-day flow
+spends one call preparing, one collection metadata call, and 88 score polls
+(about 44 minutes): exactly 90. If preparation happened on an earlier UTC day,
+the absolute collection maximum is 89 score polls, or 44.5 minutes. Any other
+same-day provider call requires lowering `--poll-count`; restarting a process
+does not reset quota. The quota directory must remain outside every match
+workspace.
 
-## Limitations
+## Research limitations
 
-- Thirty-second polling can miss multiple points. Those intervals are gaps, not
-  training examples.
-- Bootstrap and synthetic-test success do not establish predictive edge.
-- The system needs enough independent completed matches; thousands of point
-  rows from one match are not thousands of independent experiments.
-- Public book snapshots do not reproduce queue position or every real fill.
-- Paper fees, latency, depth, partial fills, and no-fills are modeled, but real
-  execution can still be worse.
-- Pending, disputed, amended, contradictory, or unknown settlements remain
-  unresolved rather than being counted as zero.
-- Results are for research, not proof of real-money profitability.
+- Thirty-second snapshots can miss points; ambiguous intervals are gaps, not
+  invented training examples.
+- Public books do not reproduce queue position or every real fill. Paper IOC
+  fees, latency, depth, partial fills, and no-fills are models.
+- Thousands of point rows from one match are not thousands of independent
+  experiments.
+- Pending or contradictory settlements are unknown, not zero-valued results.
+- Bootstrap and synthetic success establish no predictive edge.
+- Held-out evaluation is evidence about this paper model only. It does not
+  prove real-money profitability and does not authorize real trading.
 
-Keep the original raw inputs, published artifacts, test-evaluation ledger, and
-reports together. A result without its replayable evidence and exact artifact
-digests is not evaluable.
+Keep raw evidence, approved artifacts, training outputs, cohort plans, and the
+one-time evaluation report together. A result without replayable evidence and
+exact artifact digests is not evaluable.
