@@ -12,6 +12,7 @@ import tempfile
 from .adaptive import AdaptiveArtifact
 from .canonical import canonical_json_bytes, digest, to_primitive
 from .contracts import Binding
+from .match_setup import MatchProposal, WorkspaceManifest
 from .prematch import (
     PlayerRating,
     PrematchArtifact,
@@ -80,6 +81,10 @@ def load_plain_json(path: Path | str) -> object:
 
 
 def _kind(value: object) -> str:
+    if type(value) is MatchProposal:
+        return "match_proposal"
+    if type(value) is WorkspaceManifest:
+        return "workspace_manifest"
     if type(value) is Binding:
         return "binding"
     if type(value) is PrematchArtifact:
@@ -219,6 +224,20 @@ def load_binding(path: Path | str) -> Binding:
         return binding
     except ValueError as error:
         raise OperatorJsonError("binding_invalid") from error
+
+
+def load_match_proposal(path: Path | str) -> MatchProposal:
+    try:
+        return MatchProposal.from_dict(_envelope(path, "match_proposal"))
+    except ValueError as error:
+        raise OperatorJsonError("match_proposal_invalid") from error
+
+
+def load_workspace_manifest(path: Path | str) -> WorkspaceManifest:
+    try:
+        return WorkspaceManifest.from_dict(_envelope(path, "workspace_manifest"))
+    except ValueError as error:
+        raise OperatorJsonError("workspace_manifest_invalid") from error
 
 
 _PREMATCH_FIELDS = {
