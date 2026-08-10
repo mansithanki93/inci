@@ -15,7 +15,7 @@ import stat
 import tempfile
 
 from .canonical import digest, record_id, to_primitive
-from .contracts import Binding
+from .contracts import Binding, BookLevel, MarketBook
 from .kalshi_public import (
     KalshiMarket,
     KalshiPublicResponseError,
@@ -816,6 +816,8 @@ def _validate_runtime_journal(
         bindings = tuple(store.records("derived_bindings"))
         artifacts = tuple(store.records("derived_artifacts"))
         manifests = tuple(store.records("derived_match_manifests"))
+        books = tuple(store.records("raw_market_books"))
+        markets = tuple(store.records("raw_kalshi_markets"))
     if len(bindings) != 1 or bindings[0] != expected_binding:
         raise ValueError("workspace_runtime_binding_mismatch")
     observed_artifacts: dict[str, dict[str, object]] = {}
@@ -845,6 +847,49 @@ def _validate_runtime_journal(
         or tuple((pair[0], pair[1]) for pair in stored_pins) != expected_pins
     ):
         raise ValueError("workspace_runtime_manifest_mismatch")
+    allowed_tickers = frozenset((binding.player_a_ticker, binding.player_b_ticker))
+    for row in books:
+        if type(row) is not dict or set(row) != {
+            "record_id", "market_ticker", "captured_at", "bids", "asks", "raw_digest",
+        }:
+            raise ValueError("workspace_runtime_market_book_invalid")
+        try:
+            def levels(value: object, name: str) -> tuple[BookLevel, ...]:
+                if type(value) is not list:
+                    raise ValueError("workspace_runtime_market_book_invalid")
+                output: list[BookLevel] = []
+                for item in value:
+                    level = _mapping(item, frozenset({"price", "quantity"}), name)
+                    output.append(BookLevel(
+                        _decimal(level["price"], f"{name}_price"),
+                        _decimal(level["quantity"], f"{name}_quantity"),
+                    ))
+                return tuple(output)
+
+            book = MarketBook(
+                record_id=_text(row["record_id"], "runtime_book_record_id"),
+                market_ticker=_text(row["market_ticker"], "runtime_book_ticker"),
+                captured_at=_datetime(row["captured_at"], "runtime_book_captured_at"),
+                bids=levels(row["bids"], "runtime_book_bids"),
+                asks=levels(row["asks"], "runtime_book_asks"),
+                raw_digest=_digest_text(row["raw_digest"], "runtime_book_raw_digest"),
+            )
+        except ValueError:
+            raise ValueError("workspace_runtime_market_book_invalid") from None
+        if to_primitive(book) != row or book.market_ticker not in allowed_tickers:
+            raise ValueError("workspace_runtime_market_book_mismatch")
+    for row in markets:
+        try:
+            market = _market_from_dict(row)
+            validate_market_evidence(market)
+        except (KalshiPublicResponseError, ValueError):
+            raise ValueError("workspace_runtime_market_evidence_invalid") from None
+        if (
+            to_primitive(market) != row
+            or market.market_ticker not in allowed_tickers
+            or market.event_ticker != binding.event_ticker
+        ):
+            raise ValueError("workspace_runtime_market_evidence_mismatch")
 
 
 def _validate_state_root(

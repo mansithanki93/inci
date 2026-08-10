@@ -208,3 +208,49 @@ Both exited 0 with no diagnostics.
 
 None. Runtime-state validation remains local and replay-only; it introduces no
 provider I/O, authenticated Kalshi access, or order capability.
+
+## Fix round 3 — unreferenced raw market evidence
+
+### RED
+
+Three new focused regressions failed before this fix: replay-valid but
+unreferenced `raw_market_books` accepted a foreign ticker;
+`raw_kalshi_markets` accepted a foreign ticker/event; and an approved ticker
+paired with a different event ticker also loaded successfully.
+
+### GREEN
+
+- Runtime-journal loading now validates every `raw_market_books` row as a
+  canonical `MarketBook` and requires its ticker to be exactly one of the two
+  reviewed binding tickers.
+- It validates every `raw_kalshi_markets` row as canonical public market
+  evidence and requires both a reviewed ticker and the exact reviewed event
+  ticker. This closes unreferenced, missing, and conflicting market-identity
+  paths while preserving replay validation.
+- Added three regressions covering foreign book ticker, foreign market
+  ticker/event, and an approved ticker with a mismatched event.
+
+### Verification
+
+```sh
+.venv/bin/python -m unittest tests.shadow_lab.test_match_setup.ProposalApprovalTests -v
+```
+
+Result: **20 tests passed**.
+
+```sh
+.venv/bin/python -m unittest discover -s tests/shadow_lab -t .
+```
+
+Result: **355 tests passed**.
+
+```sh
+.venv/bin/python -m compileall -q inci_shadow_lab tests/shadow_lab
+git diff --check
+```
+
+Both exited 0 with no diagnostics.
+
+### Concerns
+
+None. The additional checks inspect only local canonical JSONL evidence.

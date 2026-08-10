@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from inci_shadow_lab.canonical import canonical_json_bytes, digest, to_primitive
-from inci_shadow_lab.contracts import Binding
+from inci_shadow_lab.contracts import Binding, MarketBook
 from inci_shadow_lab.kalshi_public import KalshiMarket, KalshiSettlement, SettlementState
 from inci_shadow_lab.live_tennis import LiveTennisMatch, normalize_enrollment_match
 from inci_shadow_lab.match_setup import (
@@ -620,6 +620,66 @@ class ProposalApprovalTests(unittest.TestCase):
             approved = load_approved_workspace(workspace)
             with JsonlStore(approved.state_root) as store:
                 self.assertTrue(store.append("derived_unknown", {"record_id": "unknown-1"}))
+            with self.assertRaises(ValueError):
+                load_approved_workspace(workspace)
+
+    def test_workspace_loader_rejects_unreferenced_foreign_market_books(self) -> None:
+        """Replay-valid unused books must still belong to one reviewed paper market."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            approved = load_approved_workspace(workspace)
+            populate_runtime_journal(approved)
+            with JsonlStore(approved.state_root) as store:
+                self.assertTrue(store.append("raw_market_books", MarketBook(
+                    record_id="foreign-book",
+                    market_ticker="KXATP-26AUG10-OTHER",
+                    captured_at=SCHEDULED + timedelta(minutes=1),
+                    bids=(),
+                    asks=(),
+                    raw_digest="f" * 64,
+                )))
+            with self.assertRaises(ValueError):
+                load_approved_workspace(workspace)
+
+    def test_workspace_loader_rejects_unreferenced_foreign_market_events(self) -> None:
+        """Replay-valid unused Kalshi market rows must retain reviewed ticker and event identity."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            approved = load_approved_workspace(workspace)
+            populate_runtime_journal(approved)
+            with JsonlStore(approved.state_root) as store:
+                self.assertTrue(store.append("raw_kalshi_markets", market(
+                    "KXATP-26AUG10-OTHER",
+                    event_ticker="KXATP-26AUG10-OTHER-EVENT",
+                    captured_at=SCHEDULED + timedelta(minutes=1),
+                )))
+            with self.assertRaises(ValueError):
+                load_approved_workspace(workspace)
+
+    def test_workspace_loader_rejects_unreferenced_market_rows_with_wrong_event(self) -> None:
+        """An approved ticker cannot be reused as evidence for another Kalshi event."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            approved = load_approved_workspace(workspace)
+            populate_runtime_journal(approved)
+            with JsonlStore(approved.state_root) as store:
+                self.assertTrue(store.append("raw_kalshi_markets", market(
+                    value.player_a_ticker,
+                    event_ticker="KXATP-26AUG10-OTHER-EVENT",
+                    captured_at=SCHEDULED + timedelta(minutes=1),
+                )))
             with self.assertRaises(ValueError):
                 load_approved_workspace(workspace)
 
