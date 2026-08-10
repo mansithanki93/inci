@@ -5,7 +5,13 @@ import math
 import unittest
 
 from inci_shadow_lab.contracts import PlayerSide, Score, TransitionKind
-from inci_shadow_lab.live_tennis import LiveTennisMatch, LiveTennisScore, normalize_match, normalize_score
+from inci_shadow_lab.live_tennis import (
+    LiveTennisMatch,
+    LiveTennisScore,
+    normalize_enrollment_match,
+    normalize_match,
+    normalize_score,
+)
 from inci_shadow_lab.tennis_transition import classify_transition, legal_successors
 
 
@@ -76,6 +82,26 @@ def tennis_score(
 
 
 class LiveTennisNormalizationTests(unittest.TestCase):
+    def test_enrollment_normalization_allows_upcoming_without_relaxing_runtime_match_normalization(self) -> None:
+        """Letting an unstarted match into runtime score processing would fabricate live evidence."""
+        upcoming = match_payload(status="upcoming")
+        enrolled = normalize_enrollment_match(upcoming)
+        self.assertIsNotNone(enrolled)
+        assert enrolled is not None
+        self.assertEqual(enrolled.status, "upcoming")
+        self.assertEqual(enrolled.scheduled_at, datetime(2026, 8, 7, 11, 0, tzinfo=UTC))
+        self.assertIsNone(normalize_match(upcoming))
+        for invalid in (
+            match_payload(tour="itf", status="upcoming"),
+            match_payload(is_doubles=True, status="upcoming"),
+            match_payload(format="BO5", status="upcoming"),
+            match_payload(round="Qualifying", status="upcoming"),
+            match_payload(surface="carpet", status="upcoming"),
+            match_payload(scheduled_time=None, status="upcoming"),
+        ):
+            with self.subTest(payload=invalid):
+                self.assertIsNone(normalize_enrollment_match(invalid))
+
     def test_match_normalization_accepts_only_atp_wta_singles_explicit_bo3(self) -> None:
         """Relaxing enrolment would admit unsupported tennis into the research set."""
         cases = (

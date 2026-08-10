@@ -13,7 +13,9 @@ from .contracts import PlayerSide, Score
 _UTC = timezone.utc
 _POINTS = frozenset({"0", "15", "30", "40", "AD"})
 _ELIGIBLE_TOURS = frozenset({"atp", "wta"})
-_ELIGIBLE_STATUSES = frozenset({"live", "completed"})
+_RUNTIME_STATUSES = frozenset({"live", "completed"})
+_ENROLLMENT_STATUSES = frozenset({"upcoming", "live"})
+_MATCH_STATUSES = _RUNTIME_STATUSES | _ENROLLMENT_STATUSES
 
 
 def _utc_datetime(value: object) -> datetime | None:
@@ -111,7 +113,7 @@ class LiveTennisMatch:
             any(type(value) is not str or not value.strip() for value in (self.match_id, self.player_a_id, self.player_a_name, self.player_b_id, self.player_b_name))
             or self.player_a_id == self.player_b_id
             or self.tour not in _ELIGIBLE_TOURS
-            or self.status not in _ELIGIBLE_STATUSES
+            or self.status not in _MATCH_STATUSES
             or self.best_of != 3
             or self.surface not in {"hard", "clay", "grass"}
         ):
@@ -148,12 +150,13 @@ class LiveTennisScore:
         object.__setattr__(self, "received_at", received)
 
 
-def normalize_match(
+def _normalize_match(
     payload: object,
     *,
+    statuses: frozenset[str],
     qualifying_policy: Callable[[Mapping[str, object]], bool] | None = None,
 ) -> LiveTennisMatch | None:
-    """Normalize only the ATP/WTA, singles, explicit-BO3 enrollment subset."""
+    """Normalize one explicit ATP/WTA main-draw singles BO3 match subset."""
     if not isinstance(payload, Mapping):
         return None
     row = payload
@@ -170,7 +173,7 @@ def normalize_match(
         or surface.casefold() not in {"hard", "clay", "grass"}
         or scheduled_at is None
         or type(status) is not str
-        or status.casefold() not in _ELIGIBLE_STATUSES
+        or status.casefold() not in statuses
         or row.get("is_doubles") is not False
         or row.get("format") not in ("BO3", "BEST_OF_3")
     ):
@@ -206,6 +209,24 @@ def normalize_match(
         surface=surface.casefold(),
         scheduled_at=scheduled_at,
     )
+
+
+def normalize_enrollment_match(
+    payload: object,
+    *,
+    qualifying_policy: Callable[[Mapping[str, object]], bool] | None = None,
+) -> LiveTennisMatch | None:
+    """Normalize only a pre-start eligible ATP/WTA main-draw singles BO3 match."""
+    return _normalize_match(payload, statuses=_ENROLLMENT_STATUSES, qualifying_policy=qualifying_policy)
+
+
+def normalize_match(
+    payload: object,
+    *,
+    qualifying_policy: Callable[[Mapping[str, object]], bool] | None = None,
+) -> LiveTennisMatch | None:
+    """Normalize only score-runtime ATP/WTA main-draw singles BO3 matches."""
+    return _normalize_match(payload, statuses=_RUNTIME_STATUSES, qualifying_policy=qualifying_policy)
 
 
 def _score_mapping(payload: object) -> Mapping[str, object] | None:
