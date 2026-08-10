@@ -26,7 +26,7 @@ from .kalshi_public import (
 from .live_tennis import EnrollmentMatch, LiveTennisMatch, _restore_enrollment_match
 from .prematch import PrematchArtifact, bootstrap_artifact
 from .adaptive import AdaptiveArtifact, bootstrap_adaptive_artifact
-from .training import TradeValueArtifact, bootstrap_trade_value_artifact
+from .training import TrainingResult, TradeValueArtifact, bootstrap_trade_value_artifact
 
 
 _UTC = timezone.utc
@@ -59,9 +59,9 @@ _LIVE_MATCH_FIELDS = frozenset({
 _WORKSPACE_VERSION = "approved-workspace-v1"
 _PROPOSAL_PATH = "proposal.json"
 _BINDING_PATH = "binding.json"
-_PREMATCH_PATH = "artifacts/bootstrap-prematch.json"
-_ADAPTIVE_PATH = "artifacts/bootstrap-adaptive.json"
-_TRADE_PATH = "artifacts/bootstrap-trade.json"
+_PREMATCH_PATH = "artifacts/prematch.json"
+_ADAPTIVE_PATH = "artifacts/adaptive.json"
+_TRADE_PATH = "artifacts/trade.json"
 _STATE_PATH = "state"
 _MANIFEST_PATH = "run-manifest.json"
 _APPROVALS_PATH = "approvals"
@@ -748,9 +748,7 @@ def _validate_generation_entries(generation_root: Path) -> None:
         raise ValueError("approval_generation_layout_invalid")
     artifact_names = {entry.name: entry for entry in artifacts.iterdir()}
     if (
-        set(artifact_names) != {
-            "bootstrap-prematch.json", "bootstrap-adaptive.json", "bootstrap-trade.json",
-        }
+        set(artifact_names) != {"prematch.json", "adaptive.json", "trade.json"}
         or any(entry.is_symlink() or not entry.is_file() for entry in artifact_names.values())
     ):
         raise ValueError("approval_generation_layout_invalid")
@@ -937,6 +935,72 @@ def _validate_state_root(
         _validate_runtime_journal(state_root, binding, prematch, adaptive, trade_value)
 
 
+def _validate_reviewed_artifacts(
+    proposal: MatchProposal,
+    reviewed_at: datetime,
+    prematch: PrematchArtifact,
+    adaptive: AdaptiveArtifact,
+    trade_value: TradeValueArtifact,
+) -> str:
+    """Validate one deployable bootstrap or trained bundle and return its kind."""
+    if (
+        prematch.claim_status != _CLAIM_STATUS
+        or adaptive.claim_status != _CLAIM_STATUS
+        or trade_value.claim_status != _CLAIM_STATUS
+        or prematch.edge_claim is not False
+        or adaptive.edge_claim is not False
+        or trade_value.edge_claim is not False
+    ):
+        raise ValueError("workspace_artifact_scope_invalid")
+    training_kinds = (
+        prematch.training_kind,
+        adaptive.training_kind,
+        trade_value.training_kind,
+    )
+    expected_rating_keys = {
+        (proposal.tour, proposal.model_player_a_id),
+        (proposal.tour, proposal.model_player_b_id),
+    }
+    ratings = {
+        (rating.tour, rating.player_id): rating
+        for rating in prematch.ratings
+    }
+    if training_kinds == ("bootstrap", "bootstrap", "bootstrap"):
+        invalid = (
+            prematch.cutoff != reviewed_at
+            or adaptive.cutoff != reviewed_at
+            or trade_value.cutoff != reviewed_at
+            or set(ratings) != expected_rating_keys
+            or prematch.supported_tour_surfaces != ((proposal.tour, proposal.surface),)
+            or tuple(model.tour for model in prematch.tour_models) != (proposal.tour,)
+        )
+    elif training_kinds == ("trained", "trained", "trained"):
+        invalid = (
+            prematch.cutoff > reviewed_at
+            or adaptive.cutoff > reviewed_at
+            or trade_value.cutoff > reviewed_at
+            or adaptive.cutoff != trade_value.cutoff
+            or trade_value.source_digest not in adaptive.source_digests
+            or proposal.match_id in prematch.training_match_ids
+            or (proposal.tour, proposal.surface) not in prematch.supported_tour_surfaces
+            or expected_rating_keys - set(ratings)
+            or any(
+                proposal.surface not in dict(ratings[key].surface_ratings)
+                for key in expected_rating_keys
+                if key in ratings
+            )
+            or proposal.tour not in {model.tour for model in prematch.tour_models}
+        )
+    else:
+        invalid = True
+    if (
+        invalid
+        or prematch.id_namespace != proposal.model_id_namespace
+    ):
+        raise ValueError("workspace_artifact_scope_invalid")
+    return training_kinds[0]
+
+
 def _validate_approved_workspace(
     manifest: WorkspaceManifest,
     proposal: MatchProposal,
@@ -969,26 +1033,9 @@ def _validate_approved_workspace(
             raise ValueError("workspace_identity_mismatch")
     if binding.reviewed_at >= proposal.scheduled_at:
         raise ValueError("workspace_not_prestart")
-    if (
-        prematch.training_kind != "bootstrap"
-        or adaptive.training_kind != "bootstrap"
-        or trade_value.training_kind != "bootstrap"
-        or prematch.claim_status != _CLAIM_STATUS
-        or adaptive.claim_status != _CLAIM_STATUS
-        or trade_value.claim_status != _CLAIM_STATUS
-        or prematch.edge_claim is not False
-        or adaptive.edge_claim is not False
-        or trade_value.edge_claim is not False
-        or prematch.cutoff != binding.reviewed_at
-        or adaptive.cutoff != binding.reviewed_at
-        or trade_value.cutoff != binding.reviewed_at
-        or prematch.id_namespace != proposal.model_id_namespace
-        or tuple((rating.tour, rating.player_id) for rating in prematch.ratings)
-        != tuple(sorted(((proposal.tour, proposal.model_player_a_id), (proposal.tour, proposal.model_player_b_id))))
-        or prematch.supported_tour_surfaces != ((proposal.tour, proposal.surface),)
-        or tuple(model.tour for model in prematch.tour_models) != (proposal.tour,)
-    ):
-        raise ValueError("workspace_artifact_scope_invalid")
+    _validate_reviewed_artifacts(
+        proposal, binding.reviewed_at, prematch, adaptive, trade_value,
+    )
 
 
 def _load_approval_generation(
@@ -1046,7 +1093,51 @@ def _approval_artifacts(
     proposal: MatchProposal,
     reviewed_by: str,
     reviewed_at: datetime,
+    prematch_artifact: PrematchArtifact | None,
+    training_result: TrainingResult | None,
 ) -> tuple[Binding, PrematchArtifact, AdaptiveArtifact, TradeValueArtifact, WorkspaceManifest]:
+    if (prematch_artifact is None) != (training_result is None):
+        raise ValueError("approval_artifact_pair_required")
+    if prematch_artifact is None:
+        prematch = bootstrap_artifact(
+            cutoff=reviewed_at,
+            supported_players=(
+                (proposal.tour, proposal.model_player_a_id),
+                (proposal.tour, proposal.model_player_b_id),
+            ),
+            supported_surfaces=(proposal.surface,),
+        )
+        adaptive = bootstrap_adaptive_artifact(cutoff=reviewed_at)
+        trade_value = bootstrap_trade_value_artifact(cutoff=reviewed_at)
+    else:
+        if type(prematch_artifact) is not PrematchArtifact or type(training_result) is not TrainingResult:
+            raise ValueError("approval_artifact_input_invalid")
+        try:
+            prematch_artifact.__post_init__()
+            training_result.__post_init__()
+        except ValueError as error:
+            raise ValueError("approval_artifact_input_invalid") from error
+        adaptive_artifact = training_result.artifacts.adaptive
+        trade_artifact = training_result.artifacts.trade_value
+        partition_match_ids = {
+            match_id
+            for group in (
+                training_result.partitions.train_match_ids,
+                training_result.partitions.validation_match_ids,
+                training_result.partitions.test_match_ids,
+            )
+            for match_id in group
+        }
+        if (
+            _validate_reviewed_artifacts(
+                proposal, reviewed_at, prematch_artifact, adaptive_artifact, trade_artifact,
+            ) != "trained"
+            or proposal.match_id in partition_match_ids
+        ):
+            raise ValueError("approval_artifact_scope_invalid")
+        prematch = prematch_artifact
+        adaptive = adaptive_artifact
+        trade_value = trade_artifact
     binding = Binding.create(
         provider_id_namespace=proposal.provider_id_namespace,
         match_id=proposal.match_id,
@@ -1066,16 +1157,6 @@ def _approval_artifacts(
         reviewed_at=reviewed_at,
         reviewed_by=reviewed_by,
     )
-    prematch = bootstrap_artifact(
-        cutoff=reviewed_at,
-        supported_players=(
-            (proposal.tour, proposal.model_player_a_id),
-            (proposal.tour, proposal.model_player_b_id),
-        ),
-        supported_surfaces=(proposal.surface,),
-    )
-    adaptive = bootstrap_adaptive_artifact(cutoff=reviewed_at)
-    trade_value = bootstrap_trade_value_artifact(cutoff=reviewed_at)
     return binding, prematch, adaptive, trade_value, WorkspaceManifest.create(
         proposal=proposal,
         binding=binding,
@@ -1179,6 +1260,9 @@ def approve_proposal(
     proposal_digest: str,
     reviewed_by: str,
     reviewed_at: datetime,
+    *,
+    prematch_artifact: PrematchArtifact | None = None,
+    training_result: TrainingResult | None = None,
 ) -> WorkspaceManifest:
     """Publish one immutable generation, then atomically commit only its pointer."""
     from .operator_io import load_match_proposal, write_operator_json
@@ -1196,7 +1280,7 @@ def approve_proposal(
         if reviewed_time >= proposal.scheduled_at:
             raise ValueError("approval_not_prestart")
         binding, prematch, adaptive, trade_value, manifest = _approval_artifacts(
-            proposal, reviewed_by, reviewed_time,
+            proposal, reviewed_by, reviewed_time, prematch_artifact, training_result,
         )
         pointer_path = root / _CURRENT_APPROVAL_PATH
         if pointer_path.exists():
