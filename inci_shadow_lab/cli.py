@@ -159,11 +159,9 @@ def _collect_command(args: argparse.Namespace, services: object | None) -> str:
         _parser().error("collect requires --poll-count between 1 and 89")
     (
         root, binding_path, prematch_path, adaptive_path, trade_path,
-        training_result_path, suggested_quota_root, quota_protected_paths,
+        training_result_path, suggested_quota_root,
     ) = _runtime_inputs(args)
-    dependencies = _with_runtime_quota_root(
-        dependencies, suggested_quota_root, quota_protected_paths,
-    )
+    dependencies = _with_runtime_quota_root(dependencies, suggested_quota_root)
     observations, opportunities = collect(
         store_root=root,
         binding_path=binding_path,
@@ -185,12 +183,10 @@ def _post_collection_command(args: argparse.Namespace, services: object | None) 
     dependencies = OperatorServices() if services is None else services
     (
         root, binding_path, prematch_path, adaptive_path, trade_path,
-        training_result_path, suggested_quota_root, quota_protected_paths,
+        training_result_path, suggested_quota_root,
     ) = _runtime_inputs(args)
     if args.command == "reconcile-settlement":
-        dependencies = _with_runtime_quota_root(
-            dependencies, suggested_quota_root, quota_protected_paths,
-        )
+        dependencies = _with_runtime_quota_root(dependencies, suggested_quota_root)
     inputs = {
         "store_root": root,
         "binding_path": binding_path,
@@ -227,10 +223,7 @@ def _runtime_model_paths(args: argparse.Namespace) -> tuple[Path | None, Path | 
 
 def _runtime_inputs(
     args: argparse.Namespace,
-) -> tuple[
-    Path, Path, Path, Path | None, Path | None, Path | None, Path | None,
-    tuple[Path, ...],
-]:
+) -> tuple[Path, Path, Path, Path | None, Path | None, Path | None, Path | None]:
     """Resolve either one immutable approved workspace or the legacy explicit paths."""
     workspace = getattr(args, "workspace", None)
     if workspace is not None:
@@ -262,10 +255,6 @@ def _runtime_inputs(
             trade_path,
             None,
             approved.root.parent / ".inci-shadow-live-tennis-quota",
-            (
-                approved.root, approved.generation_root, approved.state_root,
-                binding_path, prematch_path, adaptive_path, trade_path,
-            ),
         )
     adaptive_path, trade_path, training_result_path = _runtime_model_paths(args)
     root = Path(_required(args, "store"))
@@ -279,33 +268,18 @@ def _runtime_inputs(
         trade_path,
         training_result_path,
         None,
-        tuple(
-            path for path in (
-                root, binding_path, prematch_path, adaptive_path, trade_path,
-                training_result_path,
-            )
-            if path is not None
-        ),
     )
 
 
 def _with_runtime_quota_root(
     services: object,
     suggested_quota_root: Path | None,
-    protected_paths: tuple[Path, ...],
 ) -> object:
     """Use the configured ledger when supplied, otherwise keep workspace quota sibling-local."""
-    from .operator import OperatorServices, validate_quota_root
+    from .operator import OperatorServices
 
-    if type(services) is OperatorServices:
-        quota_root = services.quota_root or suggested_quota_root
-        if quota_root is not None:
-            return replace(
-                services,
-                quota_root=validate_quota_root(
-                    quota_root, protected_paths=protected_paths,
-                ),
-            )
+    if type(services) is OperatorServices and services.quota_root is None and suggested_quota_root is not None:
+        return replace(services, quota_root=suggested_quota_root)
     return services
 
 
@@ -409,7 +383,11 @@ def _evaluation_report(path: str) -> str:
     )
 
 
-def _dry_run_command(args: argparse.Namespace, root: Path | None) -> str:
+def _dry_run_command(
+    args: argparse.Namespace,
+    root: Path | None,
+    services: object | None,
+) -> str:
     """Validate every local input without opening a transport or writing state."""
     if args.command == "prepare-match":
         from .operator import _proposal_text
@@ -447,12 +425,14 @@ def _dry_run_command(args: argparse.Namespace, root: Path | None) -> str:
             DEFAULT_DAILY_BUDGET,
             live_tennis_api_key_from_environment,
         )
-        from .operator import _loaded_files
+        from .operator import (
+            OperatorServices,
+            _loaded_files,
+            _quota_ledger_root,
+            validate_quota_root,
+        )
 
-        (
-            _state_root, binding, prematch, adaptive, trade, result, _quota_root,
-            _quota_protected_paths,
-        ) = _runtime_inputs(args)
+        state_root, binding, prematch, adaptive, trade, result, suggested_quota_root = _runtime_inputs(args)
         _loaded_files(
             binding,
             prematch,
@@ -468,6 +448,19 @@ def _dry_run_command(args: argparse.Namespace, root: Path | None) -> str:
             if type(args.poll_count) is not int or not 1 <= args.poll_count < DEFAULT_DAILY_BUDGET:
                 _parser().error("collect requires --poll-count between 1 and 89")
         if args.command in {"collect", "reconcile-settlement"}:
+            dependencies = OperatorServices() if services is None else services
+            dependencies = _with_runtime_quota_root(dependencies, suggested_quota_root)
+            if type(dependencies) is not OperatorServices:
+                raise ValueError("operator_services_invalid")
+            validate_quota_root(
+                _quota_ledger_root(state_root, dependencies),
+                store_root=state_root,
+                binding_path=binding,
+                prematch_path=prematch,
+                adaptive_path=adaptive,
+                trade_path=trade,
+                training_result_path=result,
+            )
             live_tennis_api_key_from_environment()
         return "local inputs and canonical digests valid"
     if args.command in {"train-adaptive", "train-trade-value"}:
@@ -555,7 +548,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, han
         return 0
     if args.dry_run:
         root = Path(args.store) if getattr(args, "store", None) is not None else None
-        detail = _dry_run_command(args, root)
+        detail = _dry_run_command(args, root, services)
         print(f"{args.command}: {NO_EDGE_CLAIM}; {detail}; dry-run uses no network or order capability", file=output)
         return 0
     if args.command == "prepare-match":
