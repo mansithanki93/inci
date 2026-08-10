@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import unittest
@@ -154,6 +155,171 @@ class LiveTennisTransportTests(unittest.TestCase):
 
             self.assertEqual(len(session.calls), 1)
             self.assertTrue(root.resolve().joinpath(self.QUOTA_FILE).is_file())
+
+    def test_quota_root_and_ledger_are_restricted_to_owner_access(self) -> None:
+        """Permissive provider state could expose durable quota metadata to other users."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "quota"
+            root.mkdir(mode=0o777)
+            root.chmod(0o777)
+            ledger = root / self.QUOTA_FILE
+            ledger.write_bytes(b"")
+            ledger.chmod(0o666)
+
+            client = self.make_transport(root, FakeSession(), FakeClock())
+
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
+
+    def test_pid_drift_rejects_public_methods_and_the_locked_operation(self) -> None:
+        """A fork-inherited transport must fail before consulting its copied dependencies."""
+        class ExplodingClock:
+            def __call__(self) -> datetime:
+                raise AssertionError("clock consulted after pid drift")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            session = FakeSession()
+            client = LiveTennisTransport(
+                session=session, ledger_root=root,
+                clock=ExplodingClock(), daily_budget=1, api_key=KEY,
+            )
+            self.addCleanup(client.close)
+            creator_pid = os.getpid()
+
+            with patch(
+                "inci_shadow_lab.live_tennis_transport.os.getpid",
+                return_value=creator_pid + 1,
+            ):
+                for method in (
+                    client.quota_used,
+                    lambda: client.get_match("match-7"),
+                    lambda: client.get_score("match-7"),
+                ):
+                    with self.subTest(method=method), self.assertRaisesRegex(
+                        LiveTennisTransportError, "live_tennis_transport_forked",
+                    ):
+                        method()
+                with self.assertRaisesRegex(
+                    LiveTennisTransportError, "live_tennis_transport_forked",
+                ):
+                    with client._locked_ledger():
+                        self.fail("pid-drifted transport acquired the ledger lock")
+
+            self.assertEqual(session.calls, [])
+            self.assertEqual((root / self.QUOTA_FILE).read_bytes(), b"")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_forked_child_cannot_use_an_inherited_transport(self) -> None:
+        """An inherited open-file description must never bypass quota serialization."""
+        class CountingClock:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def __call__(self) -> datetime:
+                self.calls += 1
+                return NOW
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            clock = CountingClock()
+            session = FakeSession()
+            client = LiveTennisTransport(
+                session=session, ledger_root=root,
+                clock=clock, daily_budget=1, api_key=KEY,
+            )
+            self.addCleanup(client.close)
+            read_fd, write_fd = os.pipe()
+            child_pid = os.fork()
+            if child_pid == 0:  # pragma: no cover - assertions run in parent
+                os.close(read_fd)
+                try:
+                    client.get_match("match-7")
+                    result = f"ok|{clock.calls}|{len(session.calls)}"
+                except Exception as error:  # noqa: BLE001 - serialized for parent assertion
+                    result = (
+                        f"{type(error).__name__}|{error}|"
+                        f"{clock.calls}|{len(session.calls)}"
+                    )
+                os.write(write_fd, result.encode("ascii"))
+                os.close(write_fd)
+                os._exit(0)
+
+            os.close(write_fd)
+            result = os.read(read_fd, 4096).decode("ascii")
+            os.close(read_fd)
+            waited_pid, wait_status = os.waitpid(child_pid, 0)
+
+            self.assertEqual(waited_pid, child_pid)
+            self.assertTrue(os.WIFEXITED(wait_status))
+            self.assertEqual(os.WEXITSTATUS(wait_status), 0)
+            self.assertEqual(
+                result,
+                "LiveTennisTransportError|live_tennis_transport_forked|0|0",
+            )
+            self.assertEqual(session.calls, [])
+            self.assertEqual(clock.calls, 0)
+            self.assertEqual((root / self.QUOTA_FILE).read_bytes(), b"")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_child_constructed_transports_share_and_enforce_one_budget(self) -> None:
+        """Fresh child transports must retain cross-process quota serialization."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            initializer = self.make_transport(root, FakeSession(), FakeClock())
+            initializer.close()
+            start_read, start_write = os.pipe()
+            children: list[tuple[int, int]] = []
+
+            for _ in range(2):
+                result_read, result_write = os.pipe()
+                child_pid = os.fork()
+                if child_pid == 0:  # pragma: no cover - assertions run in parent
+                    os.close(start_write)
+                    os.close(result_read)
+                    os.read(start_read, 1)
+                    session = FakeSession()
+                    try:
+                        child = LiveTennisTransport(
+                            session=session, ledger_root=root,
+                            clock=FakeClock(), daily_budget=1, api_key=KEY,
+                        )
+                        try:
+                            child.get_match("match-7")
+                            result = f"ok|{len(session.calls)}"
+                        except Exception as error:  # noqa: BLE001 - parent checks public result
+                            result = f"{type(error).__name__}|{len(session.calls)}"
+                        finally:
+                            child.close()
+                    except Exception as error:  # noqa: BLE001 - parent checks constructor result
+                        result = f"construct:{type(error).__name__}|{len(session.calls)}"
+                    os.write(result_write, result.encode("ascii"))
+                    os.close(result_write)
+                    os.close(start_read)
+                    os._exit(0)
+                os.close(result_write)
+                children.append((child_pid, result_read))
+
+            os.close(start_read)
+            os.write(start_write, b"12")
+            os.close(start_write)
+            results: list[str] = []
+            for child_pid, result_read in children:
+                results.append(os.read(result_read, 4096).decode("ascii"))
+                os.close(result_read)
+                waited_pid, wait_status = os.waitpid(child_pid, 0)
+                self.assertEqual(waited_pid, child_pid)
+                self.assertTrue(os.WIFEXITED(wait_status))
+                self.assertEqual(os.WEXITSTATUS(wait_status), 0)
+
+            self.assertEqual(
+                sorted(results),
+                ["LiveTennisQuotaExceeded|0", "ok|1"],
+            )
+            self.assertEqual(
+                len((root / self.QUOTA_FILE).read_bytes().splitlines()),
+                1,
+            )
 
     def test_constructed_clients_ignore_quota_root_path_replacement(self) -> None:
         """Pinned descriptors must serialize even after the root pathname is replaced."""

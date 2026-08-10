@@ -59,6 +59,15 @@ discovery and recovery. After the required match-metadata lookup, a collection
 run can make at most 89 score polls—about 44.5 minutes at this cadence.
 Restarting the process does not reset the ledger.
 
+The shared quota ledger lives in one owner-only provider-state directory
+(`0700`) and file (`0600`). Transports are process-local: a child created by
+`fork` must construct its own transport rather than use an inherited instance.
+The ledger lock coordinates cooperative processes running as that same owner.
+Retained descriptors protect an active transport from pathname replacement,
+but deletion or replacement of the entire private provider-state root by its
+owner between independent transport lifecycles is outside this local trust
+boundary.
+
 The free endpoint is a scoreboard snapshot, not a guaranteed atomic point
 stream. Only an adjacent, unambiguous legal score transition produces an
 opportunity. Duplicates, skipped points, corrections, clock regressions, and

@@ -267,11 +267,16 @@ def _read_quota_records(descriptor: int) -> list[dict[str, object]]:
 
 
 class LiveTennisTransport:
-    """The two allowlisted Live Tennis GET routes with durable attempt accounting."""
+    """Process-local Live Tennis GET routes with durable attempt accounting.
+
+    Construct a new instance after ``fork``. The retained ledger descriptor
+    coordinates cooperative processes, not a child sharing its creator's open
+    file description.
+    """
 
     __slots__ = (
-        "_api_key", "_clock", "_daily_budget", "_ledger_fd", "_ledger_root",
-        "_owns_session", "_root_fd", "_session", "_thread_lock",
+        "_api_key", "_clock", "_creator_pid", "_daily_budget", "_ledger_fd",
+        "_ledger_root", "_owns_session", "_root_fd", "_session", "_thread_lock",
     )
 
     def __init__(
@@ -292,6 +297,7 @@ class LiveTennisTransport:
             raise ValueError("live_tennis_daily_budget_invalid")
         self._api_key = resolved_key
         self._clock = clock
+        self._creator_pid = os.getpid()
         self._daily_budget = daily_budget
         self._ledger_root = validate_live_tennis_ledger_root(ledger_root)
         self._ledger_fd = -1
@@ -342,7 +348,7 @@ class LiveTennisTransport:
         self.close()
 
     def _open_ledger(self) -> None:
-        self._ledger_root.mkdir(parents=True, exist_ok=True)
+        self._ledger_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         root_descriptor = -1
         ledger_descriptor = -1
         created = False
@@ -394,6 +400,13 @@ class LiveTennisTransport:
                 != (current_ledger.st_dev, current_ledger.st_ino)
             ):
                 raise ValueError("quota_root_layout_invalid")
+            os.fchmod(root_descriptor, 0o700)
+            os.fchmod(ledger_descriptor, 0o600)
+            if (
+                stat.S_IMODE(os.fstat(root_descriptor).st_mode) != 0o700
+                or stat.S_IMODE(os.fstat(ledger_descriptor).st_mode) != 0o600
+            ):
+                raise ValueError("quota_root_layout_invalid")
             if created:
                 os.fsync(root_descriptor)
         except ValueError:
@@ -411,8 +424,13 @@ class LiveTennisTransport:
         self._ledger_fd = ledger_descriptor
         self._root_fd = root_descriptor
 
+    def _assert_creator_process(self) -> None:
+        if os.getpid() != self._creator_pid:
+            raise LiveTennisTransportError("live_tennis_transport_forked")
+
     @contextmanager
     def _locked_ledger(self):
+        self._assert_creator_process()
         with self._thread_lock:
             if self._ledger_fd < 0:
                 raise ValueError("live_tennis_transport_closed")
@@ -431,16 +449,19 @@ class LiveTennisTransport:
 
     def quota_used(self) -> int:
         """Return the count already consumed for the clock's UTC provider day."""
+        self._assert_creator_process()
         with self._locked_ledger() as records:
             utc_day = _utc(self._clock()).date().isoformat()
             return self._used_for_day(records, utc_day)
 
     def get_match(self, match_id: str) -> dict[str, Any]:
         """Fetch the current metadata snapshot for one provider match."""
+        self._assert_creator_process()
         return self._get_json(self._match_path(match_id), route="match")
 
     def get_score(self, match_id: str) -> dict[str, Any]:
         """Fetch the current score snapshot for one provider match."""
+        self._assert_creator_process()
         return self._get_json(f"{self._match_path(match_id)}/score", route="score")
 
     @staticmethod
