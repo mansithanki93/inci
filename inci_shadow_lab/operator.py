@@ -16,7 +16,11 @@ from collections.abc import Callable, Mapping
 from .kalshi_public import KalshiPublicTransport
 from .labels import HorizonLabeler, SettlementLabeler
 from .live_tennis import LiveTennisMatch, normalize_match, normalize_score
-from .live_tennis_transport import COLLECTION_DAILY_ALLOWANCE, LiveTennisTransport
+from .live_tennis_transport import (
+    COLLECTION_DAILY_ALLOWANCE,
+    LiveTennisTransport,
+    validate_live_tennis_ledger_root,
+)
 from .operator_io import load_prematch_artifact, load_training_result
 from .paper_broker import PaperBroker
 from .runtime import POLL_INTERVAL_SECONDS, PendingExecution, ShadowRuntime
@@ -81,8 +85,6 @@ def _runtime(
     )
 
 
-_QUOTA_LAYOUT_ENTRIES = frozenset({"raw", "derived", ".live_tennis_quota.lock"})
-_QUOTA_STREAM = "raw_live_tennis_quota_attempts.jsonl"
 _WORKSPACE_LOCK_SUFFIX = ".operator.lock"
 
 
@@ -141,47 +143,6 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return left == right or left in right.parents or right in left.parents
 
 
-def _validate_existing_quota_layout(root: Path) -> None:
-    """Permit only the small JsonlStore layout owned by Live Tennis quota accounting."""
-    if root.is_symlink() or (root.exists() and not root.is_dir()):
-        raise ValueError("quota_root_invalid")
-    if not root.exists():
-        ancestor = root.parent
-        while not ancestor.exists():
-            ancestor = ancestor.parent
-        if not ancestor.is_dir():
-            raise ValueError("quota_root_layout_invalid")
-        return
-    try:
-        entries = {entry.name: entry for entry in root.iterdir()}
-    except OSError as error:
-        raise ValueError("quota_root_layout_invalid") from error
-    if set(entries) not in (
-        set(), {"raw", "derived"}, _QUOTA_LAYOUT_ENTRIES,
-    ):
-        raise ValueError("quota_root_layout_invalid")
-    for name in ("raw", "derived"):
-        if name not in entries:
-            continue
-        entry = entries[name]
-        if entry.is_symlink() or not entry.is_dir():
-            raise ValueError("quota_root_layout_invalid")
-        try:
-            children = tuple(entry.iterdir())
-        except OSError as error:
-            raise ValueError("quota_root_layout_invalid") from error
-        child_names = {child.name for child in children}
-        expected = (set(), {_QUOTA_STREAM}) if name == "raw" else (set(),)
-        if child_names not in expected or any(
-            child.is_symlink() or not child.is_file()
-            for child in children
-        ):
-            raise ValueError("quota_root_layout_invalid")
-    lock = entries.get(".live_tennis_quota.lock")
-    if lock is not None and (lock.is_symlink() or not lock.is_file()):
-        raise ValueError("quota_root_layout_invalid")
-
-
 def _quota_ledger_root(
     services: OperatorServices,
     *,
@@ -211,14 +172,12 @@ def _quota_ledger_root(
         lexical_candidate, resolved_candidate = _path_forms(candidate)
         if is_final:
             lexical_root, resolved_root = lexical_candidate, resolved_candidate
-            if candidate.is_symlink():
-                raise ValueError("quota_root_symlink_invalid")
         if (
             _paths_overlap(lexical_candidate, workspace_forms[0])
             or _paths_overlap(resolved_candidate, workspace_forms[1])
         ):
             raise ValueError("quota_root_overlaps_runtime_input")
-    _validate_existing_quota_layout(lexical_root)
+    validate_live_tennis_ledger_root(lexical_root)
     return resolved_root
 
 

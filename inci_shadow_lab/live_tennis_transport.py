@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import requests as _requests
+import stat
 import time
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -27,6 +28,9 @@ FREE_DAILY_RESERVE = 10
 COLLECTION_DAILY_ALLOWANCE = FREE_DAILY_LIMIT - FREE_DAILY_RESERVE
 DEFAULT_DAILY_BUDGET = FREE_DAILY_LIMIT
 _QUOTA_STREAM = "raw_live_tennis_quota_attempts"
+_QUOTA_STREAM_FILE = f"{_QUOTA_STREAM}.jsonl"
+_QUOTA_LOCK_FILE = ".live_tennis_quota.lock"
+_QUOTA_LAYOUT_ENTRIES = frozenset({"raw", "derived", _QUOTA_LOCK_FILE})
 _UTC = timezone.utc
 _PRIMARY_API_KEY_ENV = "LIVETENNISAPI_KEY"
 _COMPATIBILITY_API_KEY_ENV = "LIVETENNIS_API_KEY"
@@ -157,10 +161,66 @@ def _close_response(response: _Response) -> None:
         pass
 
 
+def _validate_live_tennis_ledger_layout(root: Path) -> None:
+    """Permit only the static JsonlStore layout owned by quota accounting."""
+    if root.is_symlink():
+        raise ValueError("quota_root_symlink_invalid")
+    if not root.exists():
+        ancestor = root.parent
+        while not ancestor.exists():
+            ancestor = ancestor.parent
+        if not ancestor.is_dir():
+            raise ValueError("quota_root_layout_invalid")
+        return
+    if not root.is_dir():
+        raise ValueError("quota_root_layout_invalid")
+    try:
+        entries = {entry.name: entry for entry in root.iterdir()}
+    except OSError as error:
+        raise ValueError("quota_root_layout_invalid") from error
+    # Lock-owned partial roots are safe transients while a concurrent
+    # first-use constructor creates the two empty store directories.
+    allowed = (
+        set(),
+        {_QUOTA_LOCK_FILE},
+        {_QUOTA_LOCK_FILE, "raw"},
+        {_QUOTA_LOCK_FILE, "derived"},
+        {"raw", "derived"},
+        _QUOTA_LAYOUT_ENTRIES,
+    )
+    if set(entries) not in allowed:
+        raise ValueError("quota_root_layout_invalid")
+    for name in ("raw", "derived"):
+        if name not in entries:
+            continue
+        directory = entries[name]
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("quota_root_layout_invalid")
+        try:
+            children = tuple(directory.iterdir())
+        except OSError as error:
+            raise ValueError("quota_root_layout_invalid") from error
+        child_names = {child.name for child in children}
+        expected = (set(), {_QUOTA_STREAM_FILE}) if name == "raw" else (set(),)
+        if child_names not in expected or any(
+            child.is_symlink() or not child.is_file()
+            for child in children
+        ):
+            raise ValueError("quota_root_layout_invalid")
+    lock = entries.get(_QUOTA_LOCK_FILE)
+    if lock is not None and (lock.is_symlink() or not lock.is_file()):
+        raise ValueError("quota_root_layout_invalid")
+
+
+def validate_live_tennis_ledger_root(root: Path | str) -> None:
+    """Validate a quota root without creating, locking, or loading it."""
+    _validate_live_tennis_ledger_layout(Path(os.path.abspath(Path(root))))
+
+
 class LiveTennisTransport:
     """The two allowlisted Live Tennis GET routes with durable attempt accounting."""
 
-    __slots__ = ("_api_key", "_clock", "_daily_budget", "_ledger_root", "_lock_path", "_owns_session", "_session")
+    __slots__ = ("_api_key", "_clock", "_daily_budget", "_ledger_root", "_owns_session", "_session")
 
     def __init__(
         self,
@@ -181,6 +241,8 @@ class LiveTennisTransport:
         self._api_key = resolved_key
         self._clock = clock
         self._daily_budget = daily_budget
+        self._ledger_root = Path(os.path.abspath(Path(ledger_root)))
+        validate_live_tennis_ledger_root(self._ledger_root)
         if session is None:
             owned = _requests.Session()
             # Do not consult netrc or ambient credential helpers.  In
@@ -192,9 +254,7 @@ class LiveTennisTransport:
         else:
             self._session = session
             self._owns_session = False
-        self._ledger_root = Path(ledger_root)
         self._ledger_root.mkdir(parents=True, exist_ok=True)
-        self._lock_path = self._ledger_root / ".live_tennis_quota.lock"
         with self._locked_ledger():
             pass
 
@@ -215,13 +275,67 @@ class LiveTennisTransport:
 
     @contextmanager
     def _locked_ledger(self):
-        with self._lock_path.open("a+b") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        root_descriptor = -1
+        descriptor = -1
+        try:
+            root_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            root_descriptor = os.open(self._ledger_root, root_flags)
+            if not stat.S_ISDIR(os.fstat(root_descriptor).st_mode):
+                raise ValueError("quota_root_layout_invalid")
+            no_follow = getattr(os, "O_NOFOLLOW", 0)
             try:
-                with JsonlStore(self._ledger_root) as ledger:
-                    yield ledger
+                descriptor = os.open(
+                    _QUOTA_LOCK_FILE,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | no_follow,
+                    0o600,
+                    dir_fd=root_descriptor,
+                )
+            except FileExistsError:
+                descriptor = os.open(
+                    _QUOTA_LOCK_FILE,
+                    os.O_RDWR | no_follow,
+                    dir_fd=root_descriptor,
+                )
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError("quota_root_layout_invalid")
+        except ValueError:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if root_descriptor >= 0:
+                os.close(root_descriptor)
+            raise
+        except OSError as error:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if root_descriptor >= 0:
+                os.close(root_descriptor)
+            raise ValueError("quota_root_layout_invalid") from error
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                opened_root = os.fstat(root_descriptor)
+                current_root = os.stat(self._ledger_root, follow_symlinks=False)
+            except OSError as error:
+                raise ValueError("quota_root_layout_invalid") from error
+            if (
+                not stat.S_ISDIR(current_root.st_mode)
+                or (opened_root.st_dev, opened_root.st_ino)
+                != (current_root.st_dev, current_root.st_ino)
+            ):
+                raise ValueError("quota_root_layout_invalid")
+            _validate_live_tennis_ledger_layout(self._ledger_root)
+            with JsonlStore(self._ledger_root) as ledger:
+                yield ledger
+        finally:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
             finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                os.close(descriptor)
+                os.close(root_descriptor)
 
     @staticmethod
     def _used_for_day(ledger: JsonlStore, utc_day: str) -> int:
@@ -232,8 +346,8 @@ class LiveTennisTransport:
 
     def quota_used(self) -> int:
         """Return the count already consumed for the clock's UTC provider day."""
-        utc_day = _utc(self._clock()).date().isoformat()
         with self._locked_ledger() as ledger:
+            utc_day = _utc(self._clock()).date().isoformat()
             return self._used_for_day(ledger, utc_day)
 
     def get_match(self, match_id: str) -> dict[str, Any]:
@@ -251,9 +365,9 @@ class LiveTennisTransport:
         return f"/matches/{quote(match_id.strip(), safe='')}"
 
     def _consume_attempt(self, route: str) -> None:
-        attempted_at = _utc(self._clock())
-        utc_day = attempted_at.date().isoformat()
         with self._locked_ledger() as ledger:
+            attempted_at = _utc(self._clock())
+            utc_day = attempted_at.date().isoformat()
             count = self._used_for_day(ledger, utc_day)
             if count >= self._daily_budget:
                 raise LiveTennisQuotaExceeded("live_tennis_quota_exhausted")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+import fcntl
 import os
 from pathlib import Path
 import tempfile
@@ -293,6 +294,57 @@ class LiveTennisTransportTests(unittest.TestCase):
             self.assertEqual(len(session.calls), 2)
             client.close()
 
+    def test_contended_attempt_uses_the_utc_day_after_acquiring_the_shared_lock(self) -> None:
+        """A waiter crossing UTC midnight must count toward the new day before dispatch."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clock = FakeClock()
+            session = FakeSession()
+            client = self.make_transport(root, session, clock)
+            lock_path = root / ".live_tennis_quota.lock"
+            contending = threading.Event()
+            failures: list[Exception] = []
+            real_flock = fcntl.flock
+
+            def request() -> None:
+                try:
+                    client.get_match("match-7")
+                except Exception as error:  # noqa: BLE001 - assertion inspects worker result
+                    failures.append(error)
+
+            worker = threading.Thread(target=request)
+
+            def observed_flock(descriptor: int, operation: int) -> object:
+                if threading.current_thread() is worker and operation == fcntl.LOCK_EX:
+                    contending.set()
+                return real_flock(descriptor, operation)
+
+            with lock_path.open("a+b") as held_lock:
+                real_flock(held_lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    with patch(
+                        "inci_shadow_lab.live_tennis_transport.fcntl.flock",
+                        side_effect=observed_flock,
+                    ):
+                        worker.start()
+                        self.assertTrue(contending.wait(timeout=2))
+                        clock.value += timedelta(seconds=10)
+                        self.assertEqual(clock.value.date().isoformat(), "2026-08-08")
+                        real_flock(held_lock.fileno(), fcntl.LOCK_UN)
+                        worker.join(timeout=2)
+                finally:
+                    real_flock(held_lock.fileno(), fcntl.LOCK_UN)
+
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(failures, [])
+            for _ in range(99):
+                client.get_score("match-7")
+            self.assertEqual(len(session.calls), 100)
+            with self.assertRaises(LiveTennisQuotaExceeded):
+                client.get_score("match-7")
+            self.assertEqual(len(session.calls), 100)
+            self.assertEqual(client.quota_used(), 100)
+
     def test_reopened_ledger_enforces_remaining_budget_and_never_persists_key_or_headers(self) -> None:
         """Dropping durable attempts on restart would permit quota bypass and could expose credentials on disk."""
         with tempfile.TemporaryDirectory() as directory:
@@ -372,6 +424,79 @@ class LiveTennisTransportTests(unittest.TestCase):
             self.addCleanup(lambda: [client.close() for client in clients])
             self.assertEqual(failures, [])
             self.assertEqual(len(clients), 2)
+
+    def test_direct_transport_rejects_a_symlinked_ledger_root_without_mutation(self) -> None:
+        """Direct callers cannot redirect quota accounting into a foreign directory."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            target = parent / "foreign"
+            target.mkdir()
+            ledger_link = parent / "quota-link"
+            ledger_link.symlink_to(target, target_is_directory=True)
+
+            with self.assertRaisesRegex(ValueError, "quota_root_symlink_invalid"):
+                LiveTennisTransport(
+                    session=FakeSession(), ledger_root=ledger_link,
+                    clock=FakeClock(), api_key=KEY,
+                )
+
+            self.assertTrue(ledger_link.is_symlink())
+            self.assertEqual(tuple(target.iterdir()), ())
+
+    def test_direct_transport_rejects_a_foreign_ledger_layout_without_mutation(self) -> None:
+        """Direct callers cannot adopt a general directory as the quota ledger."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            foreign = root / "unrelated.txt"
+            foreign.write_text("foreign", encoding="ascii")
+
+            with self.assertRaisesRegex(ValueError, "quota_root_layout_invalid"):
+                LiveTennisTransport(
+                    session=FakeSession(), ledger_root=root,
+                    clock=FakeClock(), api_key=KEY,
+                )
+
+            self.assertEqual(tuple(root.iterdir()), (foreign,))
+            self.assertEqual(foreign.read_text(encoding="ascii"), "foreign")
+
+    def test_direct_transport_rejects_a_non_quota_stream_without_mutation(self) -> None:
+        """Only the single provider-attempt stream belongs in this ledger."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "raw").mkdir()
+            (root / "derived").mkdir()
+            foreign = root / "raw" / "raw_unrelated.jsonl"
+            foreign.write_bytes(b"not provider quota data\n")
+
+            with self.assertRaisesRegex(ValueError, "quota_root_layout_invalid"):
+                LiveTennisTransport(
+                    session=FakeSession(), ledger_root=root,
+                    clock=FakeClock(), api_key=KEY,
+                )
+
+            self.assertEqual(foreign.read_bytes(), b"not provider quota data\n")
+            self.assertFalse((root / ".live_tennis_quota.lock").exists())
+
+    def test_direct_transport_rejects_a_symlinked_ledger_lock_without_mutation(self) -> None:
+        """The process lock must not follow a link outside the quota root."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root = parent / "quota"
+            (root / "raw").mkdir(parents=True)
+            (root / "derived").mkdir()
+            foreign_lock = parent / "foreign.lock"
+            foreign_lock.write_bytes(b"foreign")
+            (root / ".live_tennis_quota.lock").symlink_to(foreign_lock)
+
+            with self.assertRaisesRegex(ValueError, "quota_root_layout_invalid"):
+                LiveTennisTransport(
+                    session=FakeSession(), ledger_root=root,
+                    clock=FakeClock(), api_key=KEY,
+                )
+
+            self.assertEqual(foreign_lock.read_bytes(), b"foreign")
+            self.assertEqual(tuple((root / "raw").iterdir()), ())
+            self.assertEqual(tuple((root / "derived").iterdir()), ())
 
     def test_api_key_comes_from_supported_environment_names(self) -> None:
         """Ignoring the documented environment names would silently disable authenticated collection."""
