@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import os
 from pathlib import Path
 import unittest
@@ -30,6 +31,41 @@ FORBIDDEN_ORDER_NAMES = {
 
 
 class CapabilityBoundaryTests(unittest.TestCase):
+    def test_runtime_orchestration_accepts_no_unreviewed_path_inputs(self) -> None:
+        """A caller must not bypass approval with stores, artifacts, or training results."""
+        from inci_shadow_lab.operator import (
+            collect,
+            label_horizons,
+            reconcile_settlement,
+        )
+
+        expected = {
+            collect: (
+                "workspace", "poll_count", "latency_ms",
+                "max_staleness_ms", "services",
+            ),
+            label_horizons: (
+                "workspace", "latency_ms", "max_staleness_ms", "services",
+            ),
+            reconcile_settlement: (
+                "workspace", "latency_ms", "max_staleness_ms", "services",
+            ),
+        }
+        for function, names in expected.items():
+            with self.subTest(function=function.__name__):
+                parameters = inspect.signature(function).parameters
+                self.assertEqual(tuple(parameters), names)
+                self.assertTrue(all(
+                    parameter.kind is inspect.Parameter.KEYWORD_ONLY
+                    for parameter in parameters.values()
+                ))
+
+    def test_cli_has_no_effect_handler_injection_surface(self) -> None:
+        """Public command execution must always use the reviewed production boundary."""
+        from inci_shadow_lab.cli import main
+
+        self.assertNotIn("handlers", inspect.signature(main).parameters)
+
     def test_package_has_no_real_order_or_general_network_capability(self) -> None:
         violations: list[str] = []
         for path in sorted(PACKAGE.glob("*.py")):

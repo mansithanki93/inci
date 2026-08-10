@@ -1622,6 +1622,43 @@ class RuntimeCollectionTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_runtime_commands_require_only_an_approved_workspace_path(self) -> None:
+        """Runtime operation must not retain a second explicit-path activation route."""
+        from inci_shadow_lab.cli import _parser
+
+        parser = _parser()
+        forbidden = (
+            "--store", "--binding", "--prematch-artifact",
+            "--adaptive-artifact", "--trade-artifact", "--training-result",
+        )
+        for command in ("collect", "label-horizons", "reconcile-settlement"):
+            with self.subTest(command=command, case="workspace-required"):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args([command])
+            parsed = parser.parse_args([command, "--workspace", "/approved/match"])
+            self.assertEqual(parsed.workspace, "/approved/match")
+            for flag in forbidden:
+                with self.subTest(command=command, flag=flag):
+                    with self.assertRaises(SystemExit):
+                        parser.parse_args([
+                            command, "--workspace", "/approved/match",
+                            flag, "/unreviewed/input",
+                        ])
+
+    def test_offline_commands_retain_explicit_store_and_artifact_inputs(self) -> None:
+        """Removing runtime injection must not remove explicit offline evaluation inputs."""
+        from inci_shadow_lab.cli import _parser
+
+        parsed = _parser().parse_args([
+            "evaluate", "--store", "/offline/ledger",
+            "--training-result", "/offline/training-result.json",
+            "--cohort-plan", "/offline/cohort.json",
+            "--match-store", "/offline/match",
+            "--output", "/offline/report.json",
+        ])
+        self.assertEqual(parsed.store, "/offline/ledger")
+        self.assertEqual(parsed.training_result, "/offline/training-result.json")
+
     def test_dry_run_requires_real_inputs_and_bootstrap_is_explicit(self) -> None:
         from inci_shadow_lab.cli import main
         with tempfile.TemporaryDirectory() as directory:
@@ -1641,21 +1678,6 @@ class CliTests(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         main([command, "--store", str(root), "--dry-run"])
             self.assertEqual(main(["report", "--store", str(root), "--dry-run"]), 0)
-
-    def test_non_dry_commands_require_and_execute_injected_effect_handlers(self) -> None:
-        from inci_shadow_lab.cli import main
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            main(["init-store", "--store", str(root)])
-            seen: list[tuple[str, Path]] = []
-            handlers = {
-                command: (lambda command: lambda store: seen.append((command, store)))(command)
-                for command in ("validate-binding", "collect", "label-horizons", "reconcile-settlement", "train-prematch", "train-adaptive", "train-trade-value", "evaluate")
-            }
-            for command in handlers:
-                self.assertEqual(main([command, "--store", str(root)], handlers=handlers, stdout=StringIO()), 0)
-            self.assertEqual(tuple(command for command, _ in seen), tuple(handlers))
-
 
 if __name__ == "__main__":
     unittest.main()

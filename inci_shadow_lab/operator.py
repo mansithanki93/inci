@@ -15,13 +15,7 @@ from .kalshi_public import KalshiPublicTransport
 from .labels import HorizonLabeler, SettlementLabeler
 from .live_tennis import LiveTennisMatch, normalize_match, normalize_score
 from .live_tennis_transport import DEFAULT_DAILY_BUDGET, LiveTennisTransport
-from .operator_io import (
-    load_adaptive_artifact,
-    load_binding,
-    load_prematch_artifact,
-    load_training_result,
-    load_trade_value_artifact,
-)
+from .operator_io import load_prematch_artifact, load_training_result
 from .paper_broker import PaperBroker
 from .runtime import POLL_INTERVAL_SECONDS, PendingExecution, ShadowRuntime
 from .store import JsonlStore
@@ -78,85 +72,6 @@ def _runtime(
         sleep=services.sleep,
         clock=services.clock,
     )
-
-
-def _loaded_files(
-    binding_path: Path,
-    prematch_path: Path,
-    adaptive_path: Path | None,
-    trade_path: Path | None,
-    *,
-    training_result_path: Path | None = None,
-) -> tuple[object, object, object, object]:
-    binding = load_binding(binding_path)
-    prematch = load_prematch_artifact(prematch_path)
-    if training_result_path is not None:
-        if adaptive_path is not None or trade_path is not None:
-            raise ValueError("model_artifact_inputs_conflict")
-        result = load_training_result(training_result_path)
-        adaptive, trade = result.artifacts.adaptive, result.artifacts.trade_value
-        _validate_runtime_bundle(binding, prematch, adaptive, trade)
-        return binding, prematch, adaptive, trade
-    if adaptive_path is None or trade_path is None:
-        raise ValueError("model_artifacts_missing")
-    adaptive = load_adaptive_artifact(adaptive_path)
-    trade = load_trade_value_artifact(trade_path)
-    # Standalone files cannot prove which partition and input digest produced
-    # a trained pair.  Trained operation therefore requires the signed bundle.
-    if adaptive.training_kind != "bootstrap" or trade.training_kind != "bootstrap":
-        raise ValueError("trained_model_bundle_required")
-    if adaptive.cutoff != trade.cutoff:
-        raise ValueError("bootstrap_model_pair_mismatch")
-    _validate_runtime_bundle(binding, prematch, adaptive, trade)
-    return binding, prematch, adaptive, trade
-
-
-def _validate_runtime_bundle(
-    binding: object,
-    prematch: object,
-    adaptive: object,
-    trade: object,
-) -> None:
-    """Prove local artifact coherence before any transport object or state writer opens."""
-    from .contracts import Binding
-    from .prematch import PrematchArtifact, predict_prematch
-    from .adaptive import AdaptiveArtifact
-    from .training import TradeValueArtifact
-    from .runtime import ShadowRuntime
-
-    if (
-        type(binding) is not Binding
-        or type(prematch) is not PrematchArtifact
-        or type(adaptive) is not AdaptiveArtifact
-        or type(trade) is not TradeValueArtifact
-    ):
-        raise ValueError("runtime_artifact_bundle_invalid")
-    try:
-        ShadowRuntime._validate_artifacts(prematch, adaptive, trade)
-    except ValueError as error:
-        raise ValueError("runtime_artifact_bundle_invalid") from error
-    if (
-        binding.provider_id_namespace != "livetennisapi:v1"
-        or binding.model_id_namespace != prematch.id_namespace
-        or adaptive.training_kind != trade.training_kind
-    ):
-        raise ValueError("runtime_artifact_bundle_mismatch")
-    if any(
-        artifact.cutoff >= binding.scheduled_at
-        for artifact in (prematch, adaptive, trade)
-    ):
-        raise ValueError("runtime_artifact_cutoff_not_prestart")
-    try:
-        predict_prematch(
-            prematch,
-            match_start=binding.scheduled_at,
-            tour=binding.tour,
-            surface=binding.surface,
-            player_a_id=binding.model_player_a_id,
-            player_b_id=binding.model_player_b_id,
-        )
-    except ValueError as error:
-        raise ValueError("runtime_prematch_scope_invalid") from error
 
 
 _QUOTA_LAYOUT_ENTRIES = frozenset({"raw", "derived", ".live_tennis_quota.lock"})
@@ -219,27 +134,15 @@ def _validate_existing_quota_layout(root: Path) -> None:
 def _quota_ledger_root(
     services: OperatorServices,
     *,
-    store_root: Path,
-    binding_path: Path,
-    prematch_path: Path,
-    adaptive_path: Path | None,
-    trade_path: Path | None,
-    training_result_path: Path | None,
+    workspace_root: Path,
 ) -> Path:
-    """Resolve and preflight one provider ledger without opening a writer."""
-    protected_paths = tuple(
-        path for path in (
-            store_root, binding_path, prematch_path, adaptive_path, trade_path,
-            training_result_path,
-        )
-        if path is not None
-    )
-    if type(services) is not OperatorServices or any(
-        not isinstance(path, Path) for path in protected_paths
-    ):
+    """Resolve one provider-wide ledger independently of the match workspace."""
+    if type(services) is not OperatorServices or not isinstance(workspace_root, Path):
         raise ValueError("quota_root_invalid")
-    provider_state_root: Path | None = None
+    workspace_forms = _path_forms(workspace_root)
+    provider_state_root: Path | None
     if services.quota_root is not None:
+        provider_state_root = None
         quota_root = services.quota_root
     else:
         configured_root = os.environ.get("INCI_SHADOW_STATE_ROOT")
@@ -249,7 +152,6 @@ def _quota_ledger_root(
             else Path.home() / ".local" / "state" / "inci-shadow"
         )
         quota_root = provider_state_root / "live-tennis-quota"
-    protected_forms = tuple(_path_forms(path) for path in protected_paths)
     checked_paths = (
         (provider_state_root, False), (quota_root, True),
     ) if provider_state_root is not None else ((quota_root, True),)
@@ -260,10 +162,9 @@ def _quota_ledger_root(
             lexical_root, resolved_root = lexical_candidate, resolved_candidate
             if candidate.is_symlink():
                 raise ValueError("quota_root_symlink_invalid")
-        if any(
-            _paths_overlap(lexical_candidate, lexical_protected)
-            or _paths_overlap(resolved_candidate, resolved_protected)
-            for lexical_protected, resolved_protected in protected_forms
+        if (
+            _paths_overlap(lexical_candidate, workspace_forms[0])
+            or _paths_overlap(resolved_candidate, workspace_forms[1])
         ):
             raise ValueError("quota_root_overlaps_runtime_input")
     _validate_existing_quota_layout(lexical_root)
@@ -494,12 +395,7 @@ def doctor_status(*, workspace: Path | str | None) -> str:
 
 def collect(
     *,
-    store_root: Path,
-    binding_path: Path,
-    prematch_path: Path,
-    adaptive_path: Path | None,
-    trade_path: Path | None,
-    training_result_path: Path | None = None,
+    workspace: Path | str,
     poll_count: int,
     latency_ms: int,
     max_staleness_ms: int,
@@ -515,26 +411,19 @@ def collect(
         or type(services) is not OperatorServices
     ):
         raise ValueError("collect_config_invalid")
-    binding, prematch, adaptive, trade = _loaded_files(
-        binding_path, prematch_path, adaptive_path, trade_path,
-        training_result_path=training_result_path,
-    )
-    quota_root = _quota_ledger_root(
-        services,
-        store_root=store_root,
-        binding_path=binding_path,
-        prematch_path=prematch_path,
-        adaptive_path=adaptive_path,
-        trade_path=trade_path,
-        training_result_path=training_result_path,
-    )
+    from .match_setup import load_approved_workspace
+
+    approved = load_approved_workspace(workspace)
+    binding, prematch = approved.binding, approved.prematch
+    adaptive, trade = approved.adaptive, approved.trade_value
+    quota_root = _quota_ledger_root(services, workspace_root=approved.root)
     with LiveTennisTransport(
         session=services.live_session,
         ledger_root=quota_root,
         clock=services.clock,
     ) as live, KalshiPublicTransport(
         session=services.kalshi_session, clock=services.clock,
-    ) as kalshi, JsonlStore(store_root) as store:
+    ) as kalshi, JsonlStore(approved.state_root) as store:
         match = normalize_match(live.get_match(binding.match_id))  # type: ignore[attr-defined]
         if match is None:
             raise ValueError("provider_match_not_eligible")
@@ -602,23 +491,23 @@ def collect(
 
 def label_horizons(
     *,
-    store_root: Path,
-    binding_path: Path,
-    prematch_path: Path,
-    adaptive_path: Path | None,
-    trade_path: Path | None,
-    training_result_path: Path | None = None,
+    workspace: Path | str,
     latency_ms: int,
     max_staleness_ms: int,
     services: OperatorServices,
 ) -> int:
     """Fetch one public book pair and finalize only labels causally due now."""
-    if type(latency_ms) is not int or latency_ms < 0 or type(max_staleness_ms) is not int or max_staleness_ms < 1:
+    if (
+        type(latency_ms) is not int or latency_ms < 0
+        or type(max_staleness_ms) is not int or max_staleness_ms < 1
+        or type(services) is not OperatorServices
+    ):
         raise ValueError("label_config_invalid")
-    binding, prematch, adaptive, trade = _loaded_files(
-        binding_path, prematch_path, adaptive_path, trade_path,
-        training_result_path=training_result_path,
-    )
+    from .match_setup import load_approved_workspace
+
+    approved = load_approved_workspace(workspace)
+    binding, prematch = approved.binding, approved.prematch
+    adaptive, trade = approved.adaptive, approved.trade_value
     match = LiveTennisMatch(
         binding.match_id, binding.tour.casefold(), binding.player_a_id,  # type: ignore[attr-defined]
         binding.player_a_name, binding.player_b_id, binding.player_b_name,  # type: ignore[attr-defined]
@@ -626,7 +515,7 @@ def label_horizons(
     )
     with KalshiPublicTransport(
         session=services.kalshi_session, clock=services.clock,
-    ) as kalshi, JsonlStore(store_root) as store:
+    ) as kalshi, JsonlStore(approved.state_root) as store:
         runtime = _runtime(
             store=store, binding=binding, prematch=prematch, adaptive=adaptive,
             trade=trade, latency_ms=latency_ms, max_staleness_ms=max_staleness_ms,
@@ -648,39 +537,31 @@ def label_horizons(
 
 def reconcile_settlement(
     *,
-    store_root: Path,
-    binding_path: Path,
-    prematch_path: Path,
-    adaptive_path: Path | None,
-    trade_path: Path | None,
-    training_result_path: Path | None = None,
+    workspace: Path | str,
     latency_ms: int,
     max_staleness_ms: int,
     services: OperatorServices,
 ) -> int:
     """Fetch provider terminal evidence plus both finalized public markets."""
-    if type(latency_ms) is not int or latency_ms < 0 or type(max_staleness_ms) is not int or max_staleness_ms < 1:
+    if (
+        type(latency_ms) is not int or latency_ms < 0
+        or type(max_staleness_ms) is not int or max_staleness_ms < 1
+        or type(services) is not OperatorServices
+    ):
         raise ValueError("settlement_config_invalid")
-    binding, prematch, adaptive, trade = _loaded_files(
-        binding_path, prematch_path, adaptive_path, trade_path,
-        training_result_path=training_result_path,
-    )
-    quota_root = _quota_ledger_root(
-        services,
-        store_root=store_root,
-        binding_path=binding_path,
-        prematch_path=prematch_path,
-        adaptive_path=adaptive_path,
-        trade_path=trade_path,
-        training_result_path=training_result_path,
-    )
+    from .match_setup import load_approved_workspace
+
+    approved = load_approved_workspace(workspace)
+    binding, prematch = approved.binding, approved.prematch
+    adaptive, trade = approved.adaptive, approved.trade_value
+    quota_root = _quota_ledger_root(services, workspace_root=approved.root)
     with LiveTennisTransport(
         session=services.live_session,
         ledger_root=quota_root,
         clock=services.clock,
     ) as live, KalshiPublicTransport(
         session=services.kalshi_session, clock=services.clock,
-    ) as kalshi, JsonlStore(store_root) as store:
+    ) as kalshi, JsonlStore(approved.state_root) as store:
         terminal_payload = live.get_match(binding.match_id)  # type: ignore[attr-defined]
         match = normalize_match(terminal_payload)
         if match is None or match.status != "completed":
