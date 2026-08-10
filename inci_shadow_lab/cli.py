@@ -411,7 +411,6 @@ def _dry_run_command(
             OperatorServices,
             _loaded_files,
             _quota_ledger_root,
-            validate_quota_root,
         )
 
         state_root, binding, prematch, adaptive, trade, result = _runtime_inputs(args)
@@ -433,8 +432,8 @@ def _dry_run_command(
             dependencies = OperatorServices() if services is None else services
             if type(dependencies) is not OperatorServices:
                 raise ValueError("operator_services_invalid")
-            validate_quota_root(
-                _quota_ledger_root(dependencies),
+            _quota_ledger_root(
+                dependencies,
                 store_root=state_root,
                 binding_path=binding,
                 prematch_path=prematch,

@@ -159,19 +159,6 @@ def _validate_runtime_bundle(
         raise ValueError("runtime_prematch_scope_invalid") from error
 
 
-def _quota_ledger_root(services: OperatorServices) -> Path:
-    """Resolve the one provider-wide ledger without consulting match-local paths."""
-    if services.quota_root is not None:
-        return services.quota_root
-    configured_root = os.environ.get("INCI_SHADOW_STATE_ROOT")
-    state_root = (
-        Path(configured_root).expanduser()
-        if configured_root
-        else Path.home() / ".local" / "state" / "inci-shadow"
-    )
-    return state_root / "live-tennis-quota"
-
-
 _QUOTA_LAYOUT_ENTRIES = frozenset({"raw", "derived", ".live_tennis_quota.lock"})
 _QUOTA_STREAM = "raw_live_tennis_quota_attempts.jsonl"
 
@@ -229,8 +216,8 @@ def _validate_existing_quota_layout(root: Path) -> None:
         raise ValueError("quota_root_layout_invalid")
 
 
-def validate_quota_root(
-    quota_root: Path,
+def _quota_ledger_root(
+    services: OperatorServices,
     *,
     store_root: Path,
     binding_path: Path,
@@ -239,7 +226,7 @@ def validate_quota_root(
     trade_path: Path | None,
     training_result_path: Path | None,
 ) -> Path:
-    """Return a safe dedicated quota root without opening a provider or state writer."""
+    """Resolve and preflight one provider ledger without opening a writer."""
     protected_paths = tuple(
         path for path in (
             store_root, binding_path, prematch_path, adaptive_path, trade_path,
@@ -247,18 +234,36 @@ def validate_quota_root(
         )
         if path is not None
     )
-    if not isinstance(quota_root, Path) or any(
+    if type(services) is not OperatorServices or any(
         not isinstance(path, Path) for path in protected_paths
     ):
         raise ValueError("quota_root_invalid")
-    lexical_root, resolved_root = _path_forms(quota_root)
-    if quota_root.is_symlink():
-        raise ValueError("quota_root_symlink_invalid")
-    for protected in protected_paths:
-        lexical_protected, resolved_protected = _path_forms(protected)
-        if (
-            _paths_overlap(lexical_root, lexical_protected)
-            or _paths_overlap(resolved_root, resolved_protected)
+    provider_state_root: Path | None = None
+    if services.quota_root is not None:
+        quota_root = services.quota_root
+    else:
+        configured_root = os.environ.get("INCI_SHADOW_STATE_ROOT")
+        provider_state_root = (
+            Path(configured_root).expanduser()
+            if configured_root
+            else Path.home() / ".local" / "state" / "inci-shadow"
+        )
+        quota_root = provider_state_root / "live-tennis-quota"
+    protected_forms = tuple(_path_forms(path) for path in protected_paths)
+    checked_paths = (
+        (provider_state_root, False), (quota_root, True),
+    ) if provider_state_root is not None else ((quota_root, True),)
+    lexical_root = resolved_root = quota_root
+    for candidate, is_final in checked_paths:
+        lexical_candidate, resolved_candidate = _path_forms(candidate)
+        if is_final:
+            lexical_root, resolved_root = lexical_candidate, resolved_candidate
+            if candidate.is_symlink():
+                raise ValueError("quota_root_symlink_invalid")
+        if any(
+            _paths_overlap(lexical_candidate, lexical_protected)
+            or _paths_overlap(resolved_candidate, resolved_protected)
+            for lexical_protected, resolved_protected in protected_forms
         ):
             raise ValueError("quota_root_overlaps_runtime_input")
     _validate_existing_quota_layout(lexical_root)
@@ -514,8 +519,8 @@ def collect(
         binding_path, prematch_path, adaptive_path, trade_path,
         training_result_path=training_result_path,
     )
-    quota_root = validate_quota_root(
-        _quota_ledger_root(services),
+    quota_root = _quota_ledger_root(
+        services,
         store_root=store_root,
         binding_path=binding_path,
         prematch_path=prematch_path,
@@ -660,8 +665,8 @@ def reconcile_settlement(
         binding_path, prematch_path, adaptive_path, trade_path,
         training_result_path=training_result_path,
     )
-    quota_root = validate_quota_root(
-        _quota_ledger_root(services),
+    quota_root = _quota_ledger_root(
+        services,
         store_root=store_root,
         binding_path=binding_path,
         prematch_path=prematch_path,

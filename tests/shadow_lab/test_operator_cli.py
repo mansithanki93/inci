@@ -753,6 +753,64 @@ class RealOperatorCommandTests(unittest.TestCase):
             self.assertEqual((live.urls, kalshi.urls), ([], []))
             self.assertEqual(load_approved_workspace(workspace).root, workspace)
 
+    def test_environment_state_root_cannot_be_the_workspace_or_generation(self) -> None:
+        """The provider-state base itself must stay outside the approved boundary."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices
+
+        for protected_base in ("workspace", "generation"):
+            with self.subTest(protected_base=protected_base), tempfile.TemporaryDirectory() as directory:
+                workspace = Path(directory) / "workspace"
+                approved = _approved_workspace(workspace)
+                state_root = (
+                    workspace
+                    if protected_base == "workspace"
+                    else approved.generation_root  # type: ignore[attr-defined]
+                )
+                live, kalshi = _RouteSession([{}]), _RouteSession([])
+                with patch.dict("os.environ", {
+                    "LIVETENNISAPI_KEY": "test-provider-key",
+                    "INCI_SHADOW_STATE_ROOT": str(state_root),
+                }, clear=True):
+                    with self.assertRaisesRegex(ValueError, "quota_root_overlaps_runtime_input"):
+                        main([
+                            "collect", "--workspace", str(workspace), "--poll-count", "1",
+                        ], stdout=StringIO(), services=OperatorServices(
+                            live_session=live, kalshi_session=kalshi,
+                        ))
+                self.assertFalse((state_root / "live-tennis-quota").exists())
+                self.assertEqual((live.urls, kalshi.urls), ([], []))
+                self.assertEqual(load_approved_workspace(workspace).root, workspace)
+
+    def test_environment_state_root_overlap_dry_run_uses_the_real_preflight(self) -> None:
+        """Dry-run must reject each unsafe provider-state base without writes or GETs."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices
+
+        for protected_base in ("workspace", "generation"):
+            with self.subTest(protected_base=protected_base), tempfile.TemporaryDirectory() as directory:
+                workspace = Path(directory) / "workspace"
+                approved = _approved_workspace(workspace)
+                state_root = (
+                    workspace
+                    if protected_base == "workspace"
+                    else approved.generation_root  # type: ignore[attr-defined]
+                )
+                live, kalshi = _RouteSession([]), _RouteSession([])
+                with patch.dict("os.environ", {
+                    "LIVETENNISAPI_KEY": "test-provider-key",
+                    "INCI_SHADOW_STATE_ROOT": str(state_root),
+                }, clear=True):
+                    with self.assertRaisesRegex(ValueError, "quota_root_overlaps_runtime_input"):
+                        main([
+                            "collect", "--workspace", str(workspace), "--dry-run",
+                        ], stdout=StringIO(), services=OperatorServices(
+                            live_session=live, kalshi_session=kalshi,
+                        ))
+                self.assertFalse((state_root / "live-tennis-quota").exists())
+                self.assertEqual((live.urls, kalshi.urls), ([], []))
+                self.assertEqual(load_approved_workspace(workspace).root, workspace)
+
     def test_direct_collect_rejects_a_quota_symlink_to_workspace_state_before_network(self) -> None:
         """A configured sibling symlink must not redirect quota writes into approved state."""
         from inci_shadow_lab.match_setup import load_approved_workspace
