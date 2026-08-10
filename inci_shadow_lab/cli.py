@@ -159,9 +159,11 @@ def _collect_command(args: argparse.Namespace, services: object | None) -> str:
         _parser().error("collect requires --poll-count between 1 and 89")
     (
         root, binding_path, prematch_path, adaptive_path, trade_path,
-        training_result_path, suggested_quota_root,
+        training_result_path, suggested_quota_root, quota_protected_paths,
     ) = _runtime_inputs(args)
-    dependencies = _with_runtime_quota_root(dependencies, suggested_quota_root)
+    dependencies = _with_runtime_quota_root(
+        dependencies, suggested_quota_root, quota_protected_paths,
+    )
     observations, opportunities = collect(
         store_root=root,
         binding_path=binding_path,
@@ -183,9 +185,12 @@ def _post_collection_command(args: argparse.Namespace, services: object | None) 
     dependencies = OperatorServices() if services is None else services
     (
         root, binding_path, prematch_path, adaptive_path, trade_path,
-        training_result_path, suggested_quota_root,
+        training_result_path, suggested_quota_root, quota_protected_paths,
     ) = _runtime_inputs(args)
-    dependencies = _with_runtime_quota_root(dependencies, suggested_quota_root)
+    if args.command == "reconcile-settlement":
+        dependencies = _with_runtime_quota_root(
+            dependencies, suggested_quota_root, quota_protected_paths,
+        )
     inputs = {
         "store_root": root,
         "binding_path": binding_path,
@@ -222,7 +227,10 @@ def _runtime_model_paths(args: argparse.Namespace) -> tuple[Path | None, Path | 
 
 def _runtime_inputs(
     args: argparse.Namespace,
-) -> tuple[Path, Path, Path, Path | None, Path | None, Path | None, Path | None]:
+) -> tuple[
+    Path, Path, Path, Path | None, Path | None, Path | None, Path | None,
+    tuple[Path, ...],
+]:
     """Resolve either one immutable approved workspace or the legacy explicit paths."""
     workspace = getattr(args, "workspace", None)
     if workspace is not None:
@@ -242,40 +250,62 @@ def _runtime_inputs(
 
         approved = load_approved_workspace(workspace)
         manifest = approved.manifest
+        binding_path = approved.generation_root / manifest.binding_path
+        prematch_path = approved.generation_root / manifest.prematch_path
+        adaptive_path = approved.generation_root / manifest.adaptive_path
+        trade_path = approved.generation_root / manifest.trade_path
         return (
             approved.state_root,
-            approved.generation_root / manifest.binding_path,
-            approved.generation_root / manifest.prematch_path,
-            approved.generation_root / manifest.adaptive_path,
-            approved.generation_root / manifest.trade_path,
+            binding_path,
+            prematch_path,
+            adaptive_path,
+            trade_path,
             None,
             approved.root.parent / ".inci-shadow-live-tennis-quota",
+            (
+                approved.root, approved.generation_root, approved.state_root,
+                binding_path, prematch_path, adaptive_path, trade_path,
+            ),
         )
     adaptive_path, trade_path, training_result_path = _runtime_model_paths(args)
+    root = Path(_required(args, "store"))
+    binding_path = Path(_required(args, "binding"))
+    prematch_path = Path(_required(args, "prematch_artifact"))
     return (
-        Path(_required(args, "store")),
-        Path(_required(args, "binding")),
-        Path(_required(args, "prematch_artifact")),
+        root,
+        binding_path,
+        prematch_path,
         adaptive_path,
         trade_path,
         training_result_path,
         None,
+        tuple(
+            path for path in (
+                root, binding_path, prematch_path, adaptive_path, trade_path,
+                training_result_path,
+            )
+            if path is not None
+        ),
     )
 
 
 def _with_runtime_quota_root(
     services: object,
     suggested_quota_root: Path | None,
+    protected_paths: tuple[Path, ...],
 ) -> object:
     """Use the configured ledger when supplied, otherwise keep workspace quota sibling-local."""
-    from .operator import OperatorServices
+    from .operator import OperatorServices, validate_quota_root
 
-    if (
-        type(services) is OperatorServices
-        and services.quota_root is None
-        and suggested_quota_root is not None
-    ):
-        return replace(services, quota_root=suggested_quota_root)
+    if type(services) is OperatorServices:
+        quota_root = services.quota_root or suggested_quota_root
+        if quota_root is not None:
+            return replace(
+                services,
+                quota_root=validate_quota_root(
+                    quota_root, protected_paths=protected_paths,
+                ),
+            )
     return services
 
 
@@ -419,7 +449,10 @@ def _dry_run_command(args: argparse.Namespace, root: Path | None) -> str:
         )
         from .operator import _loaded_files
 
-        _state_root, binding, prematch, adaptive, trade, result, _quota_root = _runtime_inputs(args)
+        (
+            _state_root, binding, prematch, adaptive, trade, result, _quota_root,
+            _quota_protected_paths,
+        ) = _runtime_inputs(args)
         _loaded_files(
             binding,
             prematch,

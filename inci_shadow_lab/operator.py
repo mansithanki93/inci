@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import os
 import time
 from pathlib import Path
 from collections.abc import Callable, Mapping
@@ -161,6 +162,150 @@ def _validate_runtime_bundle(
 def _quota_ledger_root(store_root: Path, services: OperatorServices) -> Path:
     """Keep provider quota state outside a caller's durable match state by default."""
     return services.quota_root if services.quota_root is not None else store_root.parent / "quota"
+
+
+_QUOTA_LAYOUT_ENTRIES = frozenset({"raw", "derived", ".live_tennis_quota.lock"})
+_QUOTA_STREAM = "raw_live_tennis_quota_attempts.jsonl"
+
+
+def _path_forms(path: Path) -> tuple[Path, Path]:
+    try:
+        lexical = Path(os.path.abspath(path))
+        return lexical, lexical.resolve(strict=False)
+    except OSError as error:
+        raise ValueError("quota_root_invalid") from error
+
+
+def _paths_overlap(left: Path, right: Path) -> bool:
+    return left == right or left in right.parents or right in left.parents
+
+
+def _validate_existing_quota_layout(root: Path) -> None:
+    """Permit only the small JsonlStore layout owned by Live Tennis quota accounting."""
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError("quota_root_invalid")
+    if not root.exists():
+        ancestor = root.parent
+        while not ancestor.exists():
+            ancestor = ancestor.parent
+        if not ancestor.is_dir():
+            raise ValueError("quota_root_layout_invalid")
+        return
+    try:
+        entries = {entry.name: entry for entry in root.iterdir()}
+    except OSError as error:
+        raise ValueError("quota_root_layout_invalid") from error
+    if set(entries) not in (
+        set(), {"raw", "derived"}, _QUOTA_LAYOUT_ENTRIES,
+    ):
+        raise ValueError("quota_root_layout_invalid")
+    for name in ("raw", "derived"):
+        if name not in entries:
+            continue
+        entry = entries[name]
+        if entry.is_symlink() or not entry.is_dir():
+            raise ValueError("quota_root_layout_invalid")
+        try:
+            children = tuple(entry.iterdir())
+        except OSError as error:
+            raise ValueError("quota_root_layout_invalid") from error
+        expected = {_QUOTA_STREAM} if name == "raw" else set()
+        if {child.name for child in children} != expected or any(
+            child.is_symlink() or not child.is_file()
+            for child in children
+        ):
+            raise ValueError("quota_root_layout_invalid")
+    lock = entries.get(".live_tennis_quota.lock")
+    if lock is not None and (lock.is_symlink() or not lock.is_file()):
+        raise ValueError("quota_root_layout_invalid")
+
+
+def validate_quota_root(
+    quota_root: Path,
+    *,
+    protected_paths: tuple[Path, ...],
+) -> Path:
+    """Return a safe dedicated quota root without opening a provider or state writer."""
+    if not isinstance(quota_root, Path) or not protected_paths or any(
+        not isinstance(path, Path) for path in protected_paths
+    ):
+        raise ValueError("quota_root_invalid")
+    lexical_root, resolved_root = _path_forms(quota_root)
+    if quota_root.is_symlink():
+        raise ValueError("quota_root_symlink_invalid")
+    for protected in protected_paths:
+        lexical_protected, resolved_protected = _path_forms(protected)
+        if (
+            _paths_overlap(lexical_root, lexical_protected)
+            or _paths_overlap(resolved_root, resolved_protected)
+        ):
+            raise ValueError("quota_root_overlaps_runtime_input")
+    _validate_existing_quota_layout(lexical_root)
+    return resolved_root
+
+
+def _runtime_quota_protected_paths(
+    store_root: Path,
+    binding_path: Path,
+    prematch_path: Path,
+    adaptive_path: Path | None,
+    trade_path: Path | None,
+    training_result_path: Path | None,
+) -> tuple[Path, ...]:
+    """Collect runtime paths and, when applicable, their approved workspace boundary."""
+    from .match_setup import load_approved_workspace
+
+    protected = [
+        path for path in (
+            store_root, binding_path, prematch_path, adaptive_path, trade_path,
+            training_result_path,
+        )
+        if path is not None
+    ]
+    for candidate_state in _path_forms(store_root):
+        if (
+            candidate_state.name != "state"
+            or len(candidate_state.parents) < 3
+            or candidate_state.parents[1].name != "approvals"
+        ):
+            continue
+        workspace_root = candidate_state.parents[2]
+        if not (workspace_root / "current-approval.json").is_file():
+            continue
+        try:
+            approved = load_approved_workspace(workspace_root)
+        except (OSError, ValueError):
+            continue
+        if _path_forms(approved.state_root)[1] != _path_forms(store_root)[1]:
+            continue
+        manifest = approved.manifest
+        protected.extend((
+            approved.root, approved.generation_root, approved.state_root,
+            approved.generation_root / manifest.binding_path,
+            approved.generation_root / manifest.prematch_path,
+            approved.generation_root / manifest.adaptive_path,
+            approved.generation_root / manifest.trade_path,
+        ))
+        break
+    return tuple(protected)
+
+
+def _validated_runtime_quota_root(
+    store_root: Path,
+    binding_path: Path,
+    prematch_path: Path,
+    adaptive_path: Path | None,
+    trade_path: Path | None,
+    training_result_path: Path | None,
+    services: OperatorServices,
+) -> Path:
+    return validate_quota_root(
+        _quota_ledger_root(store_root, services),
+        protected_paths=_runtime_quota_protected_paths(
+            store_root, binding_path, prematch_path, adaptive_path, trade_path,
+            training_result_path,
+        ),
+    )
 
 
 def _book_pair(kalshi: object, binding: object) -> tuple[object, object]:
@@ -412,9 +557,13 @@ def collect(
         binding_path, prematch_path, adaptive_path, trade_path,
         training_result_path=training_result_path,
     )
+    quota_root = _validated_runtime_quota_root(
+        store_root, binding_path, prematch_path, adaptive_path, trade_path,
+        training_result_path, services,
+    )
     with LiveTennisTransport(
         session=services.live_session,
-        ledger_root=_quota_ledger_root(store_root, services),
+        ledger_root=quota_root,
         clock=services.clock,
     ) as live, KalshiPublicTransport(
         session=services.kalshi_session, clock=services.clock,
@@ -549,9 +698,13 @@ def reconcile_settlement(
         binding_path, prematch_path, adaptive_path, trade_path,
         training_result_path=training_result_path,
     )
+    quota_root = _validated_runtime_quota_root(
+        store_root, binding_path, prematch_path, adaptive_path, trade_path,
+        training_result_path, services,
+    )
     with LiveTennisTransport(
         session=services.live_session,
-        ledger_root=_quota_ledger_root(store_root, services),
+        ledger_root=quota_root,
         clock=services.clock,
     ) as live, KalshiPublicTransport(
         session=services.kalshi_session, clock=services.clock,

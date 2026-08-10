@@ -690,6 +690,116 @@ class RealOperatorCommandTests(unittest.TestCase):
                 ], stdout=StringIO(), services=settlement), 0)
             self.assertEqual(load_approved_workspace(workspace).root, workspace)
 
+    def test_workspace_quota_name_collision_is_rejected_before_network_and_keeps_it_canonical(self) -> None:
+        """The default sibling ledger must not become the workspace just because of its name."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / ".inci-shadow-live-tennis-quota"
+            _approved_workspace(workspace)
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "quota_root_"):
+                    main([
+                        "collect", "--workspace", str(workspace), "--poll-count", "1",
+                    ], stdout=StringIO(), services=OperatorServices(
+                        live_session=live, kalshi_session=kalshi,
+                    ))
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+            self.assertEqual(load_approved_workspace(workspace).root, workspace)
+
+    def test_direct_collect_rejects_a_quota_symlink_to_workspace_state_before_network(self) -> None:
+        """A configured sibling symlink must not redirect quota writes into approved state."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            approved = _approved_workspace(workspace)
+            quota_link = workspace.parent / "quota-link"
+            quota_link.symlink_to(approved.state_root, target_is_directory=True)  # type: ignore[attr-defined]
+            manifest = approved.manifest  # type: ignore[attr-defined]
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "quota_root_"):
+                    collect(
+                        store_root=approved.state_root,  # type: ignore[attr-defined]
+                        binding_path=approved.generation_root / manifest.binding_path,  # type: ignore[attr-defined]
+                        prematch_path=approved.generation_root / manifest.prematch_path,  # type: ignore[attr-defined]
+                        adaptive_path=approved.generation_root / manifest.adaptive_path,  # type: ignore[attr-defined]
+                        trade_path=approved.generation_root / manifest.trade_path,  # type: ignore[attr-defined]
+                        poll_count=1,
+                        latency_ms=500,
+                        max_staleness_ms=5_000,
+                        services=OperatorServices(
+                            live_session=live, kalshi_session=kalshi,
+                            quota_root=quota_link,
+                        ),
+                    )
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+            self.assertEqual(load_approved_workspace(workspace).root, workspace)
+
+    def test_direct_collect_rejects_default_quota_inside_approved_generation_before_network(self) -> None:
+        """Direct collection must not fall back to a quota directory beside approved state."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            approved = _approved_workspace(workspace)
+            manifest = approved.manifest  # type: ignore[attr-defined]
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "quota_root_"):
+                    collect(
+                        store_root=approved.state_root,  # type: ignore[attr-defined]
+                        binding_path=approved.generation_root / manifest.binding_path,  # type: ignore[attr-defined]
+                        prematch_path=approved.generation_root / manifest.prematch_path,  # type: ignore[attr-defined]
+                        adaptive_path=approved.generation_root / manifest.adaptive_path,  # type: ignore[attr-defined]
+                        trade_path=approved.generation_root / manifest.trade_path,  # type: ignore[attr-defined]
+                        poll_count=1,
+                        latency_ms=500,
+                        max_staleness_ms=5_000,
+                        services=OperatorServices(
+                            live_session=live, kalshi_session=kalshi,
+                        ),
+                    )
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+            self.assertEqual(load_approved_workspace(workspace).root, workspace)
+
+    def test_direct_collect_rejects_an_existing_nonquota_ledger_before_network(self) -> None:
+        """A pre-existing general directory cannot be adopted as quota persistence."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices, collect
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            approved = _approved_workspace(workspace)
+            quota_root = workspace.parent / "not-a-quota-ledger"
+            quota_root.mkdir()
+            (quota_root / "unrelated.txt").write_text("unrelated", encoding="ascii")
+            manifest = approved.manifest  # type: ignore[attr-defined]
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "quota_root_layout_invalid"):
+                    collect(
+                        store_root=approved.state_root,  # type: ignore[attr-defined]
+                        binding_path=approved.generation_root / manifest.binding_path,  # type: ignore[attr-defined]
+                        prematch_path=approved.generation_root / manifest.prematch_path,  # type: ignore[attr-defined]
+                        adaptive_path=approved.generation_root / manifest.adaptive_path,  # type: ignore[attr-defined]
+                        trade_path=approved.generation_root / manifest.trade_path,  # type: ignore[attr-defined]
+                        poll_count=1,
+                        latency_ms=500,
+                        max_staleness_ms=5_000,
+                        services=OperatorServices(
+                            live_session=live, kalshi_session=kalshi,
+                            quota_root=quota_root,
+                        ),
+                    )
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+            self.assertEqual(load_approved_workspace(workspace).root, workspace)
+
     def test_cross_scope_prematch_artifact_fails_before_any_provider_or_public_market_request(self) -> None:
         """A local player/surface mismatch must not consume a quota attempt or any public GET."""
         from inci_shadow_lab.operator import OperatorServices
