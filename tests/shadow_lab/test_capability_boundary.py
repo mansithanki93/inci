@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -93,6 +95,43 @@ class CapabilityBoundaryTests(unittest.TestCase):
                     if literal.startswith(("/orders", "/portfolio")) or "/trade-api/v2/orders" in literal:
                         violations.append(f"{path.name}:{node.lineno}: order-capable route literal")
         self.assertEqual(violations, [])
+
+    def test_public_kalshi_requests_ignore_ambient_exchange_credentials(self) -> None:
+        """Public market reads must not inherit ambient exchange secrets through the process environment."""
+        from inci_shadow_lab.kalshi_public import KalshiPublicTransport
+
+        class Response:
+            status_code = 200
+            headers = {"Content-Type": "application/json"}
+
+            def iter_content(self, _chunk_size: int):
+                yield b'{"market":{"ticker":"PUBLIC-YES","event_ticker":"EVENT-1","market_type":"binary","status":"active"}}'
+
+            def close(self) -> None:
+                pass
+
+        class Session:
+            def __init__(self) -> None:
+                self.headers: dict[str, str] | None = None
+
+            def get(self, _url: str, **kwargs: object) -> Response:
+                headers = kwargs["headers"]
+                assert isinstance(headers, dict)
+                self.headers = headers
+                return Response()
+
+        session = Session()
+        with patch.dict(os.environ, {
+            "KALSHI_API_KEY": "ambient-exchange-secret",
+            "KALSHI_PRIVATE_KEY": "ambient-private-secret",
+            "KALSHI_ACCESS_KEY": "ambient-access-secret",
+        }, clear=True):
+            market = KalshiPublicTransport(session=session).get_market("PUBLIC-YES")
+        self.assertEqual(market.market_ticker, "PUBLIC-YES")
+        self.assertEqual(session.headers, {
+            "Accept": "application/json",
+            "User-Agent": "inci-shadow-lab/kalshi-public",
+        })
 
     def test_operator_documentation_exists_and_is_linked(self) -> None:
         guide = ROOT / "docs" / "adaptive-shadow-lab.md"

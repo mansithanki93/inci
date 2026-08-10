@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from inci_shadow_lab.live_tennis_transport import (
     BASE_URL,
@@ -337,6 +338,41 @@ class LiveTennisTransportTests(unittest.TestCase):
                     os.environ.pop("LIVETENNIS_API_KEY", None)
                 else:
                     os.environ["LIVETENNIS_API_KEY"] = prior_secondary
+
+    def test_environment_key_precedence_rejects_empty_and_placeholder_values_without_echoing_them(self) -> None:
+        """Falling through a malformed primary key could silently use a stale compatibility secret."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(os.environ, {
+                "LIVETENNISAPI_KEY": "primary-provider-key",
+                "LIVETENNIS_API_KEY": "compatibility-provider-key",
+            }, clear=True):
+                session = FakeSession()
+                client = LiveTennisTransport(
+                    session=session, ledger_root=root, clock=FakeClock(),
+                )
+                client.get_match("match-7")
+                self.assertEqual(
+                    session.calls[0][1]["Authorization"], "Bearer primary-provider-key",
+                )
+                client.close()
+
+            for invalid in (
+                "", "   ", "REPLACE_WITH_LIVE_TENNIS_API_KEY", "<your-api-key>",
+                "dummy", "example", "test-key", "not-a-real-key", "null", "none",
+                "undefined",
+            ):
+                with self.subTest(invalid=invalid), patch.dict(os.environ, {
+                    "LIVETENNISAPI_KEY": invalid,
+                    "LIVETENNIS_API_KEY": "compatibility-provider-key",
+                }, clear=True):
+                    with self.assertRaises(ValueError) as raised:
+                        LiveTennisTransport(
+                            session=FakeSession(), ledger_root=root, clock=FakeClock(),
+                        )
+                    if invalid:
+                        self.assertNotIn(invalid, str(raised.exception))
+                    self.assertNotIn("compatibility-provider-key", str(raised.exception))
 
 
 class LiveTennisPollerTests(unittest.TestCase):

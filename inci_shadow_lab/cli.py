@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 from collections.abc import Callable, Mapping
@@ -13,7 +12,13 @@ from .replay import ReplayVerifier
 from .store import JsonlStore
 
 
-COMMANDS = ("init-store", "validate-binding", "collect", "label-horizons", "reconcile-settlement", "train-prematch", "train-adaptive", "train-trade-value", "evaluate", "report")
+COMMANDS = (
+    "init-store", "validate-binding", "collect", "label-horizons",
+    "reconcile-settlement", "train-prematch", "train-adaptive",
+    "train-trade-value", "evaluate", "report", "prepare-match",
+    "approve-match", "doctor",
+)
+RUNTIME_COMMANDS = frozenset({"collect", "label-horizons", "reconcile-settlement"})
 NO_EDGE_CLAIM = "NO_EDGE_CLAIM"
 
 
@@ -22,7 +27,8 @@ def _parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     for command in COMMANDS:
         child = subparsers.add_parser(command)
-        child.add_argument("--store", required=True)
+        if command not in {"prepare-match", "approve-match", "doctor"}:
+            child.add_argument("--store", required=command not in RUNTIME_COMMANDS)
         if command == "init-store":
             child.add_argument("--bootstrap-cutoff", dest="bootstrap_cutoff")
             child.add_argument("--artifact-dir", dest="artifact_dir")
@@ -36,7 +42,8 @@ def _parser() -> argparse.ArgumentParser:
             child.add_argument("--csv")
             child.add_argument("--cutoff")
             child.add_argument("--output")
-        elif command in {"collect", "label-horizons", "reconcile-settlement"}:
+        elif command in RUNTIME_COMMANDS:
+            child.add_argument("--workspace")
             child.add_argument("--binding")
             child.add_argument("--prematch-artifact", dest="prematch_artifact")
             child.add_argument("--adaptive-artifact", dest="adaptive_artifact")
@@ -70,6 +77,20 @@ def _parser() -> argparse.ArgumentParser:
             child.add_argument("--bootstrap-iterations", dest="bootstrap_iterations", type=int, default=1_000)
         elif command == "report":
             child.add_argument("--evaluation-report", dest="evaluation_report")
+        elif command == "prepare-match":
+            child.add_argument("--workspace", required=True)
+            child.add_argument("--match-id", dest="match_id", required=True)
+            child.add_argument("--model-player-a-id", dest="model_player_a_id", required=True)
+            child.add_argument("--model-player-b-id", dest="model_player_b_id", required=True)
+            child.add_argument("--player-a-ticker", dest="player_a_ticker", required=True)
+            child.add_argument("--player-b-ticker", dest="player_b_ticker", required=True)
+        elif command == "approve-match":
+            child.add_argument("--workspace", required=True)
+            child.add_argument("--proposal-digest", dest="proposal_digest", required=True)
+            child.add_argument("--reviewed-by", dest="reviewed_by", required=True)
+            child.add_argument("--reviewed-at", dest="reviewed_at", required=True)
+        elif command == "doctor":
+            child.add_argument("--workspace")
     return parser
 
 
@@ -129,17 +150,20 @@ def _train_prematch_command(args: argparse.Namespace, *, publish: bool = True) -
     return f"artifact_digest={artifact.artifact_digest}"
 
 
-def _collect_command(args: argparse.Namespace, root: Path, services: object | None) -> str:
+def _collect_command(args: argparse.Namespace, services: object | None) -> str:
     from .operator import OperatorServices, collect
 
     dependencies = OperatorServices() if services is None else services
     if type(args.poll_count) is not int:
         _parser().error("collect requires --poll-count between 1 and 89")
-    adaptive_path, trade_path, training_result_path = _runtime_model_paths(args)
+    (
+        root, binding_path, prematch_path, adaptive_path, trade_path,
+        training_result_path,
+    ) = _runtime_inputs(args)
     observations, opportunities = collect(
         store_root=root,
-        binding_path=Path(_required(args, "binding")),
-        prematch_path=Path(_required(args, "prematch_artifact")),
+        binding_path=binding_path,
+        prematch_path=prematch_path,
         adaptive_path=adaptive_path,
         trade_path=trade_path,
         training_result_path=training_result_path,
@@ -151,15 +175,18 @@ def _collect_command(args: argparse.Namespace, root: Path, services: object | No
     return f"observations={observations}; opportunities={opportunities}"
 
 
-def _post_collection_command(args: argparse.Namespace, root: Path, services: object | None) -> str:
+def _post_collection_command(args: argparse.Namespace, services: object | None) -> str:
     from .operator import OperatorServices, label_horizons, reconcile_settlement
 
     dependencies = OperatorServices() if services is None else services
-    adaptive_path, trade_path, training_result_path = _runtime_model_paths(args)
+    (
+        root, binding_path, prematch_path, adaptive_path, trade_path,
+        training_result_path,
+    ) = _runtime_inputs(args)
     inputs = {
         "store_root": root,
-        "binding_path": Path(_required(args, "binding")),
-        "prematch_path": Path(_required(args, "prematch_artifact")),
+        "binding_path": binding_path,
+        "prematch_path": prematch_path,
         "adaptive_path": adaptive_path,
         "trade_path": trade_path,
         "training_result_path": training_result_path,
@@ -188,6 +215,83 @@ def _runtime_model_paths(args: argparse.Namespace) -> tuple[Path | None, Path | 
         Path(_required(args, "trade_artifact")),
         None,
     )
+
+
+def _runtime_inputs(
+    args: argparse.Namespace,
+) -> tuple[Path, Path, Path, Path | None, Path | None, Path | None]:
+    """Resolve either one immutable approved workspace or the legacy explicit paths."""
+    workspace = getattr(args, "workspace", None)
+    if workspace is not None:
+        mixed = tuple(
+            name for name in (
+                "store", "binding", "prematch_artifact", "adaptive_artifact",
+                "trade_artifact", "training_result",
+            )
+            if getattr(args, name, None) is not None
+        )
+        if mixed:
+            _parser().error(
+                f"{args.command} --workspace cannot be combined with "
+                "--store or explicit runtime inputs",
+            )
+        from .match_setup import load_approved_workspace
+
+        approved = load_approved_workspace(workspace)
+        manifest = approved.manifest
+        return (
+            approved.state_root,
+            approved.generation_root / manifest.binding_path,
+            approved.generation_root / manifest.prematch_path,
+            approved.generation_root / manifest.adaptive_path,
+            approved.generation_root / manifest.trade_path,
+            None,
+        )
+    adaptive_path, trade_path, training_result_path = _runtime_model_paths(args)
+    return (
+        Path(_required(args, "store")),
+        Path(_required(args, "binding")),
+        Path(_required(args, "prematch_artifact")),
+        adaptive_path,
+        trade_path,
+        training_result_path,
+    )
+
+
+def _prepare_match_command(args: argparse.Namespace, services: object | None) -> str:
+    from .operator import OperatorServices, prepare_match
+
+    dependencies = OperatorServices() if services is None else services
+    proposal = prepare_match(
+        workspace=Path(_required(args, "workspace")),
+        match_id=_required(args, "match_id"),
+        model_player_a_id=_required(args, "model_player_a_id"),
+        model_player_b_id=_required(args, "model_player_b_id"),
+        player_a_ticker=_required(args, "player_a_ticker"),
+        player_b_ticker=_required(args, "player_b_ticker"),
+        services=dependencies,  # type: ignore[arg-type]
+    )
+    return f"proposal_digest={proposal.proposal_digest}"
+
+
+def _approve_match_command(args: argparse.Namespace) -> str:
+    from .operator import approve_match
+    from .operator_io import parse_utc
+
+    manifest = approve_match(
+        workspace=Path(_required(args, "workspace")),
+        proposal_digest=_required(args, "proposal_digest"),
+        reviewed_by=_required(args, "reviewed_by"),
+        reviewed_at=parse_utc(_required(args, "reviewed_at"), "reviewed_at"),
+    )
+    return f"manifest_digest={manifest.manifest_digest}"
+
+
+def _doctor_command(args: argparse.Namespace) -> str:
+    from .operator import doctor_status
+
+    workspace = None if args.workspace is None else Path(args.workspace)
+    return doctor_status(workspace=workspace)
 
 
 def _train_bundle_command(args: argparse.Namespace, root: Path) -> str:
@@ -254,20 +358,50 @@ def _evaluation_report(path: str) -> str:
     )
 
 
-def _dry_run_command(args: argparse.Namespace, root: Path) -> str:
+def _dry_run_command(args: argparse.Namespace, root: Path | None) -> str:
     """Validate every local input without opening a transport or writing state."""
+    if args.command == "prepare-match":
+        from .operator import _proposal_text
+
+        values = (
+            _proposal_text(_required(args, "match_id"), "match_id"),
+            _proposal_text(_required(args, "model_player_a_id"), "model_player_a_id"),
+            _proposal_text(_required(args, "model_player_b_id"), "model_player_b_id"),
+            _proposal_text(_required(args, "player_a_ticker"), "player_a_ticker"),
+            _proposal_text(_required(args, "player_b_ticker"), "player_b_ticker"),
+        )
+        if values[1] == values[2] or values[3] == values[4]:
+            raise ValueError("proposal_identifiers_not_distinct")
+        from .live_tennis_transport import live_tennis_api_key_from_environment
+
+        live_tennis_api_key_from_environment()
+        return "prepare identifiers and provider key valid; no network opened"
+    if args.command == "approve-match":
+        from .operator_io import load_match_proposal, parse_utc
+
+        proposal = load_match_proposal(Path(_required(args, "workspace")) / "proposal.json")
+        if proposal.proposal_digest != _required(args, "proposal_digest"):
+            raise ValueError("proposal_digest_mismatch")
+        parse_utc(_required(args, "reviewed_at"), "reviewed_at")
+        _required(args, "reviewed_by")
+        return "proposal and approval inputs valid; no workspace write"
+    if args.command == "doctor":
+        return _doctor_command(args)
     if args.command == "validate-binding":
         return _validate_binding_command(args, publish=False)
     if args.command == "train-prematch":
         return _train_prematch_command(args, publish=False)
-    if args.command in {"collect", "label-horizons", "reconcile-settlement"}:
-        from .live_tennis_transport import DEFAULT_DAILY_BUDGET
+    if args.command in RUNTIME_COMMANDS:
+        from .live_tennis_transport import (
+            DEFAULT_DAILY_BUDGET,
+            live_tennis_api_key_from_environment,
+        )
         from .operator import _loaded_files
 
-        adaptive, trade, result = _runtime_model_paths(args)
+        _state_root, binding, prematch, adaptive, trade, result = _runtime_inputs(args)
         _loaded_files(
-            Path(_required(args, "binding")),
-            Path(_required(args, "prematch_artifact")),
+            binding,
+            prematch,
             adaptive,
             trade,
             training_result_path=result,
@@ -280,9 +414,7 @@ def _dry_run_command(args: argparse.Namespace, root: Path) -> str:
             if type(args.poll_count) is not int or not 1 <= args.poll_count < DEFAULT_DAILY_BUDGET:
                 _parser().error("collect requires --poll-count between 1 and 89")
         if args.command in {"collect", "reconcile-settlement"}:
-            key = os.environ.get("LIVETENNISAPI_KEY") or os.environ.get("LIVETENNIS_API_KEY")
-            if type(key) is not str or not key.strip():
-                raise ValueError("live_tennis_api_key_missing")
+            live_tennis_api_key_from_environment()
         return "local inputs and canonical digests valid"
     if args.command in {"train-adaptive", "train-trade-value"}:
         from decimal import Decimal
@@ -336,6 +468,8 @@ def _dry_run_command(args: argparse.Namespace, root: Path) -> str:
     if args.command == "report":
         if args.evaluation_report:
             return _evaluation_report(args.evaluation_report)
+        if root is None:
+            _parser().error("report requires --store")
         ReplayVerifier(root).verify()
         return "replay evidence valid"
     raise ValueError("dry_run_command_invalid")
@@ -344,8 +478,8 @@ def _dry_run_command(args: argparse.Namespace, root: Path) -> str:
 def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, handlers: Mapping[str, CommandHandler] | None = None, services: object | None = None) -> int:
     output = sys.stdout if stdout is None else stdout
     args = _parser().parse_args(argv)
-    root = Path(args.store)
     if args.command == "init-store":
+        root = Path(_required(args, "store"))
         with JsonlStore(root):
             pass
         detail = ""
@@ -366,13 +500,30 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, han
         print(f"initialized {root}{detail}", file=output)
         return 0
     if args.dry_run:
+        root = Path(args.store) if getattr(args, "store", None) is not None else None
         detail = _dry_run_command(args, root)
         print(f"{args.command}: {NO_EDGE_CLAIM}; {detail}; dry-run uses no network or order capability", file=output)
+        return 0
+    if args.command == "prepare-match":
+        print(
+            f"prepare-match: {NO_EDGE_CLAIM}; {_prepare_match_command(args, services)}",
+            file=output,
+        )
+        return 0
+    if args.command == "approve-match":
+        print(
+            f"approve-match: {NO_EDGE_CLAIM}; {_approve_match_command(args)}",
+            file=output,
+        )
+        return 0
+    if args.command == "doctor":
+        print(f"doctor: {NO_EDGE_CLAIM}; {_doctor_command(args)}", file=output)
         return 0
     if args.command == "report" and args.evaluation_report:
         print(f"report: {NO_EDGE_CLAIM}; {_evaluation_report(args.evaluation_report)}", file=output)
         return 0
     if args.command == "report":
+        root = Path(_required(args, "store"))
         summary = ReplayVerifier(root).verify()
         print(f"report: {NO_EDGE_CLAIM}; replay transitions={summary.transition_count}", file=output)
         return 0
@@ -383,18 +534,20 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, han
         elif args.command == "train-prematch":
             detail = _train_prematch_command(args)
         elif args.command == "collect":
-            detail = _collect_command(args, root, services)
+            detail = _collect_command(args, services)
         elif args.command in {"label-horizons", "reconcile-settlement"}:
-            detail = _post_collection_command(args, root, services)
+            detail = _post_collection_command(args, services)
         elif args.command in {"train-adaptive", "train-trade-value"}:
+            root = Path(_required(args, "store"))
             detail = _train_bundle_command(args, root)
         elif args.command == "evaluate":
+            root = Path(_required(args, "store"))
             detail = _evaluate_command(args, root, services)
         else:
             _parser().error(f"{args.command} requires an injected paper-only command handler")
         print(f"{args.command}: {NO_EDGE_CLAIM}; {detail}", file=output)
         return 0
-    result = handler(root)
+    result = handler(Path(_required(args, "store")))
     if type(result) is int and result != 0:
         return result
     print(f"{args.command}: {NO_EDGE_CLAIM}; completed through injected paper-only handler", file=output)

@@ -27,6 +27,12 @@ FREE_DAILY_RESERVE = 10
 DEFAULT_DAILY_BUDGET = FREE_DAILY_LIMIT - FREE_DAILY_RESERVE
 _QUOTA_STREAM = "raw_live_tennis_quota_attempts"
 _UTC = timezone.utc
+_PRIMARY_API_KEY_ENV = "LIVETENNISAPI_KEY"
+_COMPATIBILITY_API_KEY_ENV = "LIVETENNIS_API_KEY"
+_PLACEHOLDER_API_KEYS = frozenset({
+    "api_key", "api-key", "changeme", "dummy", "example", "none", "null",
+    "test", "test-key", "undefined", "not-a-real-key",
+})
 
 
 class LiveTennisTransportError(RuntimeError):
@@ -68,6 +74,31 @@ class _Session(Protocol):
 
 def _utc_now() -> datetime:
     return datetime.now(_UTC)
+
+
+def _validated_api_key(value: object) -> str:
+    if type(value) is not str or not value.strip():
+        raise ValueError("live_tennis_api_key_missing")
+    key = value.strip()
+    lowered = key.casefold()
+    if (
+        lowered.startswith(("replace", "placeholder", "your_", "your-", "<"))
+        or lowered.endswith(">")
+        or lowered in _PLACEHOLDER_API_KEYS
+    ):
+        raise ValueError("live_tennis_api_key_placeholder")
+    return key
+
+
+def live_tennis_api_key_from_environment(
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Read one injected provider key without loading files or credential helpers."""
+    values: Mapping[str, str] = os.environ if environ is None else environ
+    for name in (_PRIMARY_API_KEY_ENV, _COMPATIBILITY_API_KEY_ENV):
+        if name in values:
+            return _validated_api_key(values[name])
+    raise ValueError("live_tennis_api_key_missing")
 
 
 def _utc(value: object) -> datetime:
@@ -140,15 +171,13 @@ class LiveTennisTransport:
         daily_budget: int = DEFAULT_DAILY_BUDGET,
     ) -> None:
         resolved_key = (
-            api_key
+            _validated_api_key(api_key)
             if api_key is not None
-            else os.environ.get("LIVETENNISAPI_KEY") or os.environ.get("LIVETENNIS_API_KEY")
+            else live_tennis_api_key_from_environment()
         )
-        if type(resolved_key) is not str or not resolved_key.strip():
-            raise ValueError("live_tennis_api_key_missing")
         if type(daily_budget) is not int or isinstance(daily_budget, bool) or not 1 <= daily_budget <= DEFAULT_DAILY_BUDGET:
             raise ValueError("live_tennis_daily_budget_invalid")
-        self._api_key = resolved_key.strip()
+        self._api_key = resolved_key
         self._clock = clock
         self._daily_budget = daily_budget
         if session is None:

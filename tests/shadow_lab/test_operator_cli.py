@@ -150,6 +150,46 @@ def _operator_files(root: Path) -> tuple[Path, Path, Path, Path]:
     return paths
 
 
+def _prepared_workspace(root: Path) -> tuple[object, _RouteSession, _RouteSession]:
+    """Create a real proposal through the callback-free public CLI boundary."""
+    from inci_shadow_lab.operator import OperatorServices
+    from inci_shadow_lab.operator_io import load_match_proposal
+
+    live = _RouteSession([match_payload(status="upcoming")])
+    kalshi = _RouteSession([
+        _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+    ])
+    services = OperatorServices(
+        live_session=live,
+        kalshi_session=kalshi,
+        clock=_StepClock(START - timedelta(days=1)),
+    )
+    with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+        code = main([
+            "prepare-match", "--workspace", str(root), "--match-id", "match-1",
+            "--model-player-a-id", "a", "--model-player-b-id", "b",
+            "--player-a-ticker", "A-YES", "--player-b-ticker", "B-YES",
+        ], stdout=StringIO(), services=services)
+    if code != 0:
+        raise AssertionError("prepare-match failed")
+    return load_match_proposal(root / "proposal.json"), live, kalshi
+
+
+def _approved_workspace(root: Path) -> object:
+    proposal, _live, _kalshi = _prepared_workspace(root)
+    from inci_shadow_lab.match_setup import load_approved_workspace
+
+    code = main([
+        "approve-match", "--workspace", str(root),
+        "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
+        "--reviewed-by", "operator",
+        "--reviewed-at", "2026-08-06T12:00:00Z",
+    ], stdout=StringIO())
+    if code != 0:
+        raise AssertionError("approve-match failed")
+    return load_approved_workspace(root)
+
+
 def _book_payload() -> dict[str, object]:
     return {
         "orderbook_fp": {
@@ -415,6 +455,180 @@ class StrictOperatorJsonTests(unittest.TestCase):
 
 
 class RealOperatorCommandTests(unittest.TestCase):
+    def test_prepare_match_fetches_one_exact_provider_match_and_two_public_markets_then_writes_only_proposal(self) -> None:
+        """A setup command must not publish approval/runtime state before human review."""
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.operator_io import load_match_proposal
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            live = _RouteSession([match_payload(status="upcoming")])
+            kalshi = _RouteSession([
+                _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+            ])
+            services = OperatorServices(
+                live_session=live,
+                kalshi_session=kalshi,
+                clock=_StepClock(START - timedelta(days=1)),
+            )
+            output = StringIO()
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                code = main([
+                    "prepare-match", "--workspace", str(workspace), "--match-id", "match-1",
+                    "--model-player-a-id", "a", "--model-player-b-id", "b",
+                    "--player-a-ticker", "A-YES", "--player-b-ticker", "B-YES",
+                ], stdout=output, services=services)
+            self.assertEqual(code, 0)
+            proposal = load_match_proposal(workspace / "proposal.json")
+            self.assertEqual(proposal.match_id, "match-1")
+            self.assertEqual(
+                live.urls,
+                ["https://api.livetennisapi.com/api/public/v1/matches/match-1"],
+            )
+            self.assertEqual(
+                kalshi.urls,
+                [
+                    "https://external-api.kalshi.com/trade-api/v2/markets/A-YES",
+                    "https://external-api.kalshi.com/trade-api/v2/markets/B-YES",
+                ],
+            )
+            self.assertEqual({entry.name for entry in workspace.iterdir()}, {"proposal.json"})
+            self.assertIn(proposal.proposal_digest, output.getvalue())
+
+    def test_approve_match_publishes_an_existing_proposal_without_provider_or_market_calls(self) -> None:
+        """Approval must be a local two-person step, never a second provider collection."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            proposal, live, kalshi = _prepared_workspace(workspace)
+            before_calls = (list(live.urls), list(kalshi.urls))
+            output = StringIO()
+            code = main([
+                "approve-match", "--workspace", str(workspace),
+                "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
+                "--reviewed-by", "operator",
+                "--reviewed-at", "2026-08-06T12:00:00Z",
+            ], stdout=output)
+            self.assertEqual(code, 0)
+            approved = load_approved_workspace(workspace)
+            self.assertEqual(approved.manifest.proposal_digest, proposal.proposal_digest)  # type: ignore[attr-defined]
+            self.assertEqual((live.urls, kalshi.urls), before_calls)
+            self.assertIn(approved.manifest.manifest_digest, output.getvalue())
+
+    def test_doctor_is_local_and_redacts_the_configured_provider_key(self) -> None:
+        """Diagnostic output must show readiness without opening transports or echoing credentials."""
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            _approved_workspace(workspace)
+            before = {
+                path.relative_to(workspace): path.read_bytes()
+                for path in workspace.rglob("*") if path.is_file()
+            }
+            output = StringIO()
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "doctor-secret-value"}, clear=True):
+                code = main(["doctor", "--workspace", str(workspace)], stdout=output)
+            after = {
+                path.relative_to(workspace): path.read_bytes()
+                for path in workspace.rglob("*") if path.is_file()
+            }
+            self.assertEqual(code, 0)
+            self.assertEqual(after, before)
+            self.assertIn("configured", output.getvalue())
+            self.assertNotIn("doctor-secret-value", output.getvalue())
+
+    def test_doctor_marks_a_noncanonical_proposal_workspace_invalid_without_opening_a_transport(self) -> None:
+        """Doctor must not call a workspace ready when approval would reject its extra file."""
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            _proposal, live, kalshi = _prepared_workspace(workspace)
+            (workspace / "unexpected.txt").write_text("unexpected", encoding="ascii")
+            before_calls = (list(live.urls), list(kalshi.urls))
+            output = StringIO()
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "doctor-secret-value"}, clear=True):
+                self.assertEqual(
+                    main(["doctor", "--workspace", str(workspace)], stdout=output), 0,
+                )
+            self.assertEqual((live.urls, kalshi.urls), before_calls)
+            self.assertIn("workspace=invalid", output.getvalue())
+
+    def test_prepare_match_dry_run_normalizes_identifiers_like_the_real_command(self) -> None:
+        """A dry-run success must guarantee the same duplicate-ID rejection before provider I/O."""
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "proposal_identifiers_not_distinct"):
+                    main([
+                        "prepare-match", "--workspace", str(Path(directory) / "workspace"),
+                        "--match-id", "match-1", "--model-player-a-id", "a",
+                        "--model-player-b-id", " a ", "--player-a-ticker", "A-YES",
+                        "--player-b-ticker", "B-YES", "--dry-run",
+                    ], stdout=StringIO())
+
+    def test_workspace_runtime_paths_are_resolved_locally_and_cannot_mix_with_legacy_inputs(self) -> None:
+        """An approved workspace must pin one coherent runtime instead of accepting path mixtures."""
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            approved = _approved_workspace(workspace)
+            live = _RouteSession([
+                match_payload(),
+                {
+                    "timestamp": "2026-08-07T12:00:00Z", "sets": [0, 0],
+                    "games": [[0], [0]], "points": ["0", "0"], "server": 1,
+                    "is_tiebreak": False,
+                },
+            ])
+            kalshi = _RouteSession([
+                _book_payload(), _book_payload(),
+                _active_market_payload("A-YES"), _active_market_payload("B-YES"),
+            ])
+            services = OperatorServices(
+                live_session=live, kalshi_session=kalshi,
+                clock=_Time().clock,
+            )
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                self.assertEqual(main([
+                    "collect", "--workspace", str(workspace), "--poll-count", "1",
+                ], stdout=StringIO(), services=services), 0)
+            self.assertEqual(len(live.urls), 2)
+            self.assertEqual(len(kalshi.urls), 4)
+
+            with self.assertRaises(SystemExit):
+                main([
+                    "collect", "--workspace", str(workspace),
+                    "--store", str(approved.state_root),  # type: ignore[attr-defined]
+                    "--poll-count", "1",
+                ], stdout=StringIO(), services=OperatorServices(
+                    live_session=_RouteSession([]), kalshi_session=_RouteSession([]),
+                ))
+
+    def test_cross_artifact_mismatch_fails_before_the_provider_or_public_market_requests(self) -> None:
+        """A mismatched model pair must not spend a provider request before local validation fails."""
+        from inci_shadow_lab.operator import OperatorServices
+        from inci_shadow_lab.operator_io import write_operator_json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binding_path, prematch_path, adaptive_path, trade_path = _operator_files(root)
+            write_operator_json(
+                trade_path,
+                bootstrap_trade_value_artifact(cutoff=START - timedelta(days=1)),
+            )
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "bootstrap_model_pair_mismatch"):
+                    main([
+                        "collect", "--store", str(root / "state"),
+                        "--binding", str(binding_path),
+                        "--prematch-artifact", str(prematch_path),
+                        "--adaptive-artifact", str(adaptive_path),
+                        "--trade-artifact", str(trade_path), "--poll-count", "1",
+                    ], stdout=StringIO(), services=OperatorServices(
+                        live_session=live, kalshi_session=kalshi,
+                    ))
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+
     def test_init_store_can_publish_the_first_bootstrap_model_pair(self) -> None:
         """A fresh CLI installation must be able to collect before trained rows exist."""
         from inci_shadow_lab.operator_io import (

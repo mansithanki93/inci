@@ -8,6 +8,7 @@ from hashlib import sha256
 import time
 from pathlib import Path
 from collections.abc import Callable, Mapping
+import tempfile
 
 from .kalshi_public import KalshiPublicTransport
 from .labels import HorizonLabeler, SettlementLabeler
@@ -186,6 +187,139 @@ def _score_gap_reason(payload: object) -> str:
         if timestamp is None:
             return "provider_timestamp_missing"
     return "provider_score_untrustworthy"
+
+
+def _proposal_workspace(workspace: Path | str) -> Path:
+    root = Path(workspace)
+    if root.exists():
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError("proposal_workspace_invalid")
+        try:
+            if any(root.iterdir()):
+                raise ValueError("proposal_workspace_not_empty")
+        except OSError as error:
+            raise ValueError("proposal_workspace_invalid") from error
+        return root
+    try:
+        root.mkdir(parents=True, exist_ok=False)
+    except OSError as error:
+        raise ValueError("proposal_workspace_unavailable") from error
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("proposal_workspace_invalid")
+    return root
+
+
+def _proposal_text(value: object, name: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise ValueError(f"proposal_{name}_invalid")
+    return value.strip()
+
+
+def prepare_match(
+    *,
+    workspace: Path | str,
+    match_id: str,
+    model_player_a_id: str,
+    model_player_b_id: str,
+    player_a_ticker: str,
+    player_b_ticker: str,
+    services: OperatorServices,
+):
+    """Collect exactly one pre-start provider record and two public markets into a proposal."""
+    from .live_tennis import normalize_enrollment_match
+    from .match_setup import MatchProposal
+    from .operator_io import write_operator_json
+
+    if type(services) is not OperatorServices:
+        raise ValueError("prepare_services_invalid")
+    requested_match_id = _proposal_text(match_id, "match_id")
+    requested_model_a = _proposal_text(model_player_a_id, "model_player_a_id")
+    requested_model_b = _proposal_text(model_player_b_id, "model_player_b_id")
+    requested_ticker_a = _proposal_text(player_a_ticker, "player_a_ticker")
+    requested_ticker_b = _proposal_text(player_b_ticker, "player_b_ticker")
+    if requested_model_a == requested_model_b or requested_ticker_a == requested_ticker_b:
+        raise ValueError("proposal_identifiers_not_distinct")
+    root = _proposal_workspace(workspace)
+    # Proposal preparation deliberately has no durable runtime state.  The
+    # provider quota ledger becomes shared operational state in the next task;
+    # until then this disposable ledger ensures the workspace contains only the
+    # reviewable proposal consumed by Task 2.
+    with tempfile.TemporaryDirectory(prefix="inci-shadow-prepare-") as temporary:
+        with LiveTennisTransport(
+            session=services.live_session,
+            ledger_root=Path(temporary) / "quota",
+            clock=services.clock,
+        ) as live, KalshiPublicTransport(
+            session=services.kalshi_session,
+            clock=services.clock,
+        ) as kalshi:
+            enrollment = normalize_enrollment_match(live.get_match(requested_match_id))
+            if enrollment is None or enrollment.match.match_id != requested_match_id:
+                raise ValueError("provider_match_not_eligible")
+            player_a_market = kalshi.get_market(requested_ticker_a)
+            player_b_market = kalshi.get_market(requested_ticker_b)
+            proposal = MatchProposal.create(
+                enrollment=enrollment,
+                provider_id_namespace="livetennisapi:v1",
+                model_id_namespace="historical-csv-v1",
+                model_player_a_id=requested_model_a,
+                model_player_b_id=requested_model_b,
+                player_a_ticker=requested_ticker_a,
+                player_b_ticker=requested_ticker_b,
+                player_a_market=player_a_market,
+                player_b_market=player_b_market,
+                prepared_at=services.clock(),
+            )
+    write_operator_json(root / "proposal.json", proposal)
+    return proposal
+
+
+def approve_match(
+    *,
+    workspace: Path | str,
+    proposal_digest: str,
+    reviewed_by: str,
+    reviewed_at: datetime,
+):
+    """Publish an already reviewed local proposal without opening a transport."""
+    from .match_setup import approve_proposal
+
+    return approve_proposal(workspace, proposal_digest, reviewed_by, reviewed_at)
+
+
+def doctor_status(*, workspace: Path | str | None) -> str:
+    """Report only local readiness states; never print a credential or call a provider."""
+    from .live_tennis_transport import live_tennis_api_key_from_environment
+
+    try:
+        live_tennis_api_key_from_environment()
+        key_status = "configured"
+    except ValueError as error:
+        key_status = "missing" if str(error) == "live_tennis_api_key_missing" else "invalid"
+    if workspace is None:
+        workspace_status = "not-requested"
+    else:
+        from .match_setup import _workspace_entries, load_approved_workspace
+        from .operator_io import load_match_proposal
+
+        root = Path(workspace)
+        if (root / "current-approval.json").exists():
+            try:
+                load_approved_workspace(root)
+                workspace_status = "approved"
+            except ValueError:
+                workspace_status = "invalid"
+        else:
+            try:
+                _workspace_entries(root, approved=False)
+                load_match_proposal(root / "proposal.json")
+                workspace_status = "prepared"
+            except ValueError:
+                workspace_status = "invalid"
+    return (
+        f"live_tennis_api_key={key_status}; kalshi_public=credential-blind; "
+        f"workspace={workspace_status}"
+    )
 
 
 def collect(
