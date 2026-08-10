@@ -161,10 +161,24 @@ def _close_response(response: _Response) -> None:
         pass
 
 
+def _validate_live_tennis_ledger_path(root: Path) -> None:
+    """Reject a symlink in any existing component of the lexical root."""
+    current = Path(root.anchor)
+    for component in root.parts[1:]:
+        current /= component
+        try:
+            mode = current.lstat().st_mode
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise ValueError("quota_root_layout_invalid") from error
+        if stat.S_ISLNK(mode):
+            raise ValueError("quota_root_symlink_invalid")
+
+
 def _validate_live_tennis_ledger_layout(root: Path) -> None:
     """Permit only the static JsonlStore layout owned by quota accounting."""
-    if root.is_symlink():
-        raise ValueError("quota_root_symlink_invalid")
+    _validate_live_tennis_ledger_path(root)
     if not root.exists():
         ancestor = root.parent
         while not ancestor.exists():
@@ -325,6 +339,22 @@ class LiveTennisTransport:
                 not stat.S_ISDIR(current_root.st_mode)
                 or (opened_root.st_dev, opened_root.st_ino)
                 != (current_root.st_dev, current_root.st_ino)
+            ):
+                raise ValueError("quota_root_layout_invalid")
+            try:
+                current_lock = os.stat(
+                    _QUOTA_LOCK_FILE,
+                    dir_fd=root_descriptor,
+                    follow_symlinks=False,
+                )
+            except OSError as error:
+                raise ValueError("quota_root_layout_invalid") from error
+            opened_lock = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened_lock.st_mode)
+                or not stat.S_ISREG(current_lock.st_mode)
+                or (opened_lock.st_dev, opened_lock.st_ino)
+                != (current_lock.st_dev, current_lock.st_ino)
             ):
                 raise ValueError("quota_root_layout_invalid")
             _validate_live_tennis_ledger_layout(self._ledger_root)

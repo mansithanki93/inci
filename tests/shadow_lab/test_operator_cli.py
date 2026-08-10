@@ -178,7 +178,7 @@ def _prepared_workspace(root: Path) -> tuple[object, _RouteSession, _RouteSessio
         live_session=live,
         kalshi_session=kalshi,
         clock=_StepClock(START - timedelta(days=1)),
-        quota_root=root.parent / "provider-quota",
+        quota_root=(root.parent / "provider-quota").resolve(strict=False),
     )
     with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
         code = main([
@@ -382,7 +382,7 @@ class DefaultTransportLifecycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(module._requests, "Session", return_value=fake):
                 transport = module.LiveTennisTransport(
-                    ledger_root=Path(directory), api_key="provider-secret",
+                    ledger_root=Path(directory).resolve(), api_key="provider-secret",
                 )
                 self.assertFalse(fake.trust_env)
                 transport.close()
@@ -472,7 +472,7 @@ class RealOperatorCommandTests(unittest.TestCase):
     def setUp(self) -> None:
         self._shadow_state_directory = tempfile.TemporaryDirectory()
         self.addCleanup(self._shadow_state_directory.cleanup)
-        self._shadow_state_root = Path(self._shadow_state_directory.name)
+        self._shadow_state_root = Path(self._shadow_state_directory.name).resolve()
         state_environment = patch.dict(
             "os.environ",
             {"INCI_SHADOW_STATE_ROOT": str(self._shadow_state_root)},
@@ -487,7 +487,7 @@ class RealOperatorCommandTests(unittest.TestCase):
         from inci_shadow_lab.operator_io import load_match_proposal
 
         with tempfile.TemporaryDirectory() as directory:
-            workspace = Path(directory) / "workspace"
+            workspace = Path(directory).resolve() / "workspace"
             live = _RouteSession([match_payload(status="upcoming")])
             kalshi = _RouteSession([
                 _active_market_payload("A-YES"), _active_market_payload("B-YES"),
@@ -496,7 +496,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                 live_session=live,
                 kalshi_session=kalshi,
                 clock=_StepClock(START - timedelta(days=1)),
-                quota_root=workspace.parent / "provider-quota",
+                quota_root=(workspace.parent / "provider-quota").resolve(strict=False),
             )
             output = StringIO()
             with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=True):
@@ -692,7 +692,7 @@ class RealOperatorCommandTests(unittest.TestCase):
         from inci_shadow_lab.store import JsonlStore
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             workspaces = (root / "match-a", root / "match-b")
             for workspace in workspaces:
                 _approved_workspace(workspace)
@@ -912,7 +912,7 @@ class RealOperatorCommandTests(unittest.TestCase):
         from inci_shadow_lab.operator import OperatorServices, collect
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             workspace = root / "workspace"
             _approved_workspace(workspace)
             target = root / "foreign-state"
@@ -940,7 +940,7 @@ class RealOperatorCommandTests(unittest.TestCase):
         from inci_shadow_lab.operator import OperatorServices, collect
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             workspace = root / "workspace"
             _approved_workspace(workspace)
             quota_root = root / "foreign-layout"
@@ -1073,7 +1073,7 @@ class RealOperatorCommandTests(unittest.TestCase):
         from inci_shadow_lab.operator import OperatorServices, collect, reconcile_settlement
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             workspace = root / "workspace"
             _approved_workspace(workspace)
             quota_root = root / "quota"

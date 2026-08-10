@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import fcntl
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -104,7 +105,7 @@ class LiveTennisTransportTests(unittest.TestCase):
     ) -> LiveTennisTransport:
         client = LiveTennisTransport(
             session=session,
-            ledger_root=root,
+            ledger_root=root.resolve(strict=False),
             clock=clock,
             daily_budget=daily_budget,
             api_key=api_key,
@@ -401,7 +402,7 @@ class LiveTennisTransportTests(unittest.TestCase):
     def test_concurrent_first_use_initializes_the_shared_ledger_under_lock(self) -> None:
         """Two first-use processes must not race quota directories or crash-tail loading."""
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "missing-ledger"
+            root = Path(directory).resolve() / "missing-ledger"
             gate = threading.Barrier(2)
             clients: list[LiveTennisTransport] = []
             failures: list[Exception] = []
@@ -428,7 +429,7 @@ class LiveTennisTransportTests(unittest.TestCase):
     def test_direct_transport_rejects_a_symlinked_ledger_root_without_mutation(self) -> None:
         """Direct callers cannot redirect quota accounting into a foreign directory."""
         with tempfile.TemporaryDirectory() as directory:
-            parent = Path(directory)
+            parent = Path(directory).resolve()
             target = parent / "foreign"
             target.mkdir()
             ledger_link = parent / "quota-link"
@@ -443,10 +444,30 @@ class LiveTennisTransportTests(unittest.TestCase):
             self.assertTrue(ledger_link.is_symlink())
             self.assertEqual(tuple(target.iterdir()), ())
 
+    def test_direct_transport_rejects_a_symlinked_ledger_ancestor_without_mutation(self) -> None:
+        """A missing final root must not hide a redirect in an existing parent."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            target = parent / "foreign"
+            target.mkdir()
+            ledger_parent = parent / "quota-parent"
+            ledger_parent.symlink_to(target, target_is_directory=True)
+            ledger_root = ledger_parent / "quota"
+            session = FakeSession()
+
+            with self.assertRaisesRegex(ValueError, "quota_root_symlink_invalid"):
+                LiveTennisTransport(
+                    session=session, ledger_root=ledger_root,
+                    clock=FakeClock(), api_key=KEY,
+                )
+
+            self.assertEqual(tuple(target.iterdir()), ())
+            self.assertEqual(session.calls, [])
+
     def test_direct_transport_rejects_a_foreign_ledger_layout_without_mutation(self) -> None:
         """Direct callers cannot adopt a general directory as the quota ledger."""
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             foreign = root / "unrelated.txt"
             foreign.write_text("foreign", encoding="ascii")
 
@@ -462,7 +483,7 @@ class LiveTennisTransportTests(unittest.TestCase):
     def test_direct_transport_rejects_a_non_quota_stream_without_mutation(self) -> None:
         """Only the single provider-attempt stream belongs in this ledger."""
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             (root / "raw").mkdir()
             (root / "derived").mkdir()
             foreign = root / "raw" / "raw_unrelated.jsonl"
@@ -480,7 +501,7 @@ class LiveTennisTransportTests(unittest.TestCase):
     def test_direct_transport_rejects_a_symlinked_ledger_lock_without_mutation(self) -> None:
         """The process lock must not follow a link outside the quota root."""
         with tempfile.TemporaryDirectory() as directory:
-            parent = Path(directory)
+            parent = Path(directory).resolve()
             root = parent / "quota"
             (root / "raw").mkdir(parents=True)
             (root / "derived").mkdir()
@@ -498,6 +519,94 @@ class LiveTennisTransportTests(unittest.TestCase):
             self.assertEqual(tuple((root / "raw").iterdir()), ())
             self.assertEqual(tuple((root / "derived").iterdir()), ())
 
+    def test_replaced_lock_entry_cannot_split_quota_reservation(self) -> None:
+        """A replaced lock inode must abort before stale counting can dispatch twice."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            first_session, second_session = FakeSession(), FakeSession()
+            first = self.make_transport(root, first_session, FakeClock(), daily_budget=1)
+            second = self.make_transport(root, second_session, FakeClock(), daily_budget=1)
+            lock_path = root / ".live_tennis_quota.lock"
+            reached_root_probe = threading.Event()
+            continue_from_root_probe = threading.Event()
+            continue_after_count = threading.Event()
+            condition = threading.Condition()
+            state = {"counted": False, "done": False}
+            failures: list[Exception] = []
+            real_stat = os.stat
+            real_used_for_day = LiveTennisTransport._used_for_day
+
+            def request_first() -> None:
+                try:
+                    first.get_match("match-7")
+                except Exception as error:  # noqa: BLE001 - assertion inspects public result
+                    failures.append(error)
+                finally:
+                    with condition:
+                        state["done"] = True
+                        condition.notify_all()
+
+            worker = threading.Thread(target=request_first)
+
+            def observed_stat(path: object, *args: object, **kwargs: object) -> object:
+                if (
+                    threading.current_thread() is worker
+                    and os.fspath(path) == os.fspath(root)
+                    and kwargs.get("follow_symlinks") is False
+                    and not reached_root_probe.is_set()
+                ):
+                    reached_root_probe.set()
+                    continue_from_root_probe.wait()
+                return real_stat(path, *args, **kwargs)
+
+            def observed_used_for_day(ledger: object, utc_day: str) -> int:
+                count = real_used_for_day(ledger, utc_day)  # type: ignore[arg-type]
+                if threading.current_thread() is worker:
+                    with condition:
+                        state["counted"] = True
+                        condition.notify_all()
+                    continue_after_count.wait()
+                return count
+
+            try:
+                with (
+                    patch(
+                        "inci_shadow_lab.live_tennis_transport.os.stat",
+                        side_effect=observed_stat,
+                    ),
+                    patch.object(
+                        LiveTennisTransport,
+                        "_used_for_day",
+                        side_effect=observed_used_for_day,
+                    ),
+                ):
+                    worker.start()
+                    self.assertTrue(reached_root_probe.wait(timeout=2))
+                    lock_path.unlink()
+                    lock_path.write_bytes(b"")
+                    continue_from_root_probe.set()
+                    with condition:
+                        self.assertTrue(condition.wait_for(
+                            lambda: state["counted"] or state["done"],
+                            timeout=2,
+                        ))
+                    second.get_match("match-7")
+                    continue_after_count.set()
+                    worker.join(timeout=2)
+            finally:
+                continue_from_root_probe.set()
+                continue_after_count.set()
+                worker.join(timeout=2)
+
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(first_session.calls) + len(second_session.calls), 1)
+            self.assertEqual(len(failures), 1)
+            self.assertRegex(str(failures[0]), "quota_root_layout_invalid")
+            stream = root / "raw" / "raw_live_tennis_quota_attempts.jsonl"
+            rows = stream.read_bytes().splitlines()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(json.loads(rows[0])["record"]["sequence"], 1)
+
     def test_api_key_comes_from_supported_environment_names(self) -> None:
         """Ignoring the documented environment names would silently disable authenticated collection."""
         with tempfile.TemporaryDirectory() as directory:
@@ -507,7 +616,7 @@ class LiveTennisTransportTests(unittest.TestCase):
                 os.environ["LIVETENNIS_API_KEY"] = KEY
                 session = FakeSession()
                 client = LiveTennisTransport(
-                    session=session, ledger_root=Path(directory), clock=FakeClock(),
+                    session=session, ledger_root=Path(directory).resolve(), clock=FakeClock(),
                 )
                 client.get_match("match-7")
                 self.assertEqual(session.calls[0][1]["Authorization"], f"Bearer {KEY}")
@@ -523,7 +632,7 @@ class LiveTennisTransportTests(unittest.TestCase):
     def test_environment_key_precedence_rejects_empty_and_placeholder_values_without_echoing_them(self) -> None:
         """Falling through a malformed primary key could silently use a stale compatibility secret."""
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             with patch.dict(os.environ, {
                 "LIVETENNISAPI_KEY": "primary-provider-key",
                 "LIVETENNIS_API_KEY": "compatibility-provider-key",
