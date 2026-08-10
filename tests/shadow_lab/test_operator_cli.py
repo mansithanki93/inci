@@ -520,13 +520,12 @@ class RealOperatorCommandTests(unittest.TestCase):
                 ],
             )
             self.assertEqual({entry.name for entry in workspace.iterdir()}, {"proposal.json"})
-            from inci_shadow_lab.store import JsonlStore
-
             quota_root = workspace.parent / "provider-quota"
-            with JsonlStore(quota_root) as quota:
-                self.assertEqual(
-                    len(tuple(quota.records("raw_live_tennis_quota_attempts"))), 1,
-                )
+            quota_file = quota_root / "live_tennis_quota_attempts.jsonl"
+            self.assertEqual(len(quota_file.read_bytes().splitlines()), 1)
+            self.assertEqual({entry.name for entry in quota_root.iterdir()}, {
+                "live_tennis_quota_attempts.jsonl",
+            })
             for path in quota_root.rglob("*"):
                 if path.is_file():
                     self.assertNotIn(
@@ -689,8 +688,6 @@ class RealOperatorCommandTests(unittest.TestCase):
     def test_two_approved_workspaces_share_one_safe_provider_quota_root(self) -> None:
         """Provider budget state is global and cannot be inferred from either match workspace."""
         from inci_shadow_lab.operator import OperatorServices, collect
-        from inci_shadow_lab.store import JsonlStore
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             workspaces = (root / "match-a", root / "match-b")
@@ -738,11 +735,11 @@ class RealOperatorCommandTests(unittest.TestCase):
                 and resolved_quota not in workspace.resolve().parents
                 for workspace in workspaces
             ))
-            with JsonlStore(quota_root) as quota:
-                self.assertEqual(
-                    len(tuple(quota.records("raw_live_tennis_quota_attempts"))),
-                    4,
-                )
+            quota_file = quota_root / "live_tennis_quota_attempts.jsonl"
+            self.assertEqual(len(quota_file.read_bytes().splitlines()), 4)
+            self.assertEqual({entry.name for entry in quota_root.iterdir()}, {
+                "live_tennis_quota_attempts.jsonl",
+            })
 
     def test_workspace_runtime_paths_are_resolved_locally_and_cannot_mix_with_legacy_inputs(self) -> None:
         """An approved workspace must pin one coherent runtime instead of accepting path mixtures."""

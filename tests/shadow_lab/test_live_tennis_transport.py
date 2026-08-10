@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import fcntl
-import json
 import os
 from pathlib import Path
 import tempfile
@@ -94,6 +93,8 @@ class FakeSession:
 
 
 class LiveTennisTransportTests(unittest.TestCase):
+    QUOTA_FILE = "live_tennis_quota_attempts.jsonl"
+
     def make_transport(
         self,
         root: Path,
@@ -137,6 +138,89 @@ class LiveTennisTransportTests(unittest.TestCase):
                 self.assertEqual(timeout, REQUEST_TIMEOUT_S)
                 self.assertFalse(allow_redirects)
                 self.assertTrue(stream)
+
+    def test_unresolved_standard_temporary_path_is_canonicalized_internally(self) -> None:
+        """A standard /var alias must work without callers resolving it first."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "quota"
+            session = FakeSession()
+            client = LiveTennisTransport(
+                session=session, ledger_root=root,
+                clock=FakeClock(), daily_budget=1, api_key=KEY,
+            )
+            self.addCleanup(client.close)
+
+            client.get_match("match-7")
+
+            self.assertEqual(len(session.calls), 1)
+            self.assertTrue(root.resolve().joinpath(self.QUOTA_FILE).is_file())
+
+    def test_constructed_clients_ignore_quota_root_path_replacement(self) -> None:
+        """Pinned descriptors must serialize even after the root pathname is replaced."""
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "quota"
+            first_session, second_session = FakeSession(), FakeSession()
+            first = self.make_transport(root, first_session, FakeClock(), daily_budget=1)
+            second = self.make_transport(root, second_session, FakeClock(), daily_budget=1)
+            detached = base / "detached-quota"
+            root.rename(detached)
+            root.mkdir()
+            (root / self.QUOTA_FILE).write_bytes(b"")
+            gate = threading.Barrier(2)
+            failures: list[Exception] = []
+
+            def request(client: LiveTennisTransport) -> None:
+                try:
+                    gate.wait()
+                    client.get_match("match-7")
+                except Exception as error:  # noqa: BLE001 - assertion inspects public result
+                    failures.append(error)
+
+            threads = [threading.Thread(target=request, args=(client,)) for client in (first, second)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            self.assertEqual(len(first_session.calls) + len(second_session.calls), 1)
+            self.assertEqual(len(failures), 1)
+            self.assertIsInstance(failures[0], LiveTennisQuotaExceeded)
+            self.assertEqual(len((detached / self.QUOTA_FILE).read_bytes().splitlines()), 1)
+            self.assertEqual((root / self.QUOTA_FILE).read_bytes(), b"")
+
+    def test_constructed_clients_ignore_quota_file_entry_replacement(self) -> None:
+        """Replacing the ledger directory entry cannot split the retained flock inode."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "quota"
+            first_session, second_session = FakeSession(), FakeSession()
+            first = self.make_transport(root, first_session, FakeClock(), daily_budget=1)
+            second = self.make_transport(root, second_session, FakeClock(), daily_budget=1)
+            ledger = root / self.QUOTA_FILE
+            detached = root / "detached-ledger"
+            ledger.rename(detached)
+            ledger.write_bytes(b"")
+            gate = threading.Barrier(2)
+            failures: list[Exception] = []
+
+            def request(client: LiveTennisTransport) -> None:
+                try:
+                    gate.wait()
+                    client.get_score("match-7")
+                except Exception as error:  # noqa: BLE001 - assertion inspects public result
+                    failures.append(error)
+
+            threads = [threading.Thread(target=request, args=(client,)) for client in (first, second)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            self.assertEqual(len(first_session.calls) + len(second_session.calls), 1)
+            self.assertEqual(len(failures), 1)
+            self.assertIsInstance(failures[0], LiveTennisQuotaExceeded)
+            self.assertEqual(len(detached.read_bytes().splitlines()), 1)
+            self.assertEqual(ledger.read_bytes(), b"")
 
     def test_rejects_redirects_non_json_and_oversized_responses_without_leaking_authentication(self) -> None:
         """Accepting an unbounded or redirected response could expose credentials or malformed evidence."""
@@ -302,7 +386,7 @@ class LiveTennisTransportTests(unittest.TestCase):
             clock = FakeClock()
             session = FakeSession()
             client = self.make_transport(root, session, clock)
-            lock_path = root / ".live_tennis_quota.lock"
+            lock_path = root / self.QUOTA_FILE
             contending = threading.Event()
             failures: list[Exception] = []
             real_flock = fcntl.flock
@@ -366,6 +450,32 @@ class LiveTennisTransportTests(unittest.TestCase):
                     self.assertNotIn("Authorization", text)
             restored.close()
 
+    def test_reopen_rejects_noncanonical_tampered_and_incomplete_quota_rows(self) -> None:
+        """A pinned ledger still requires exact canonical, digest-valid complete rows."""
+        cases = {
+            "noncanonical": lambda data: b" " + data,
+            "digest mismatch": lambda data: data.replace(
+                b'"route":"match"', b'"route":"score"', 1,
+            ),
+            "incomplete": lambda data: data.rstrip(b"\n"),
+        }
+        for name, tamper in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                original = self.make_transport(root, FakeSession(), FakeClock())
+                original.get_match("match-7")
+                original.close()
+                ledger = root / self.QUOTA_FILE
+                ledger.write_bytes(tamper(ledger.read_bytes()))
+
+                with self.assertRaisesRegex(
+                    ValueError, "live_tennis_quota_ledger_invalid",
+                ):
+                    LiveTennisTransport(
+                        session=FakeSession(), ledger_root=root,
+                        clock=FakeClock(), api_key=KEY,
+                    )
+
     def test_shared_ledger_reservation_is_atomic_across_clients_and_restart(self) -> None:
         """Stale per-client counters could dispatch twice while persisting only one quota attempt."""
         with tempfile.TemporaryDirectory() as directory:
@@ -400,7 +510,7 @@ class LiveTennisTransportTests(unittest.TestCase):
             reopened.close()
 
     def test_concurrent_first_use_initializes_the_shared_ledger_under_lock(self) -> None:
-        """Two first-use processes must not race quota directories or crash-tail loading."""
+        """Two first-use processes must not race ledger creation or validation."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "missing-ledger"
             gate = threading.Barrier(2)
@@ -444,26 +554,6 @@ class LiveTennisTransportTests(unittest.TestCase):
             self.assertTrue(ledger_link.is_symlink())
             self.assertEqual(tuple(target.iterdir()), ())
 
-    def test_direct_transport_rejects_a_symlinked_ledger_ancestor_without_mutation(self) -> None:
-        """A missing final root must not hide a redirect in an existing parent."""
-        with tempfile.TemporaryDirectory() as directory:
-            parent = Path(directory).resolve()
-            target = parent / "foreign"
-            target.mkdir()
-            ledger_parent = parent / "quota-parent"
-            ledger_parent.symlink_to(target, target_is_directory=True)
-            ledger_root = ledger_parent / "quota"
-            session = FakeSession()
-
-            with self.assertRaisesRegex(ValueError, "quota_root_symlink_invalid"):
-                LiveTennisTransport(
-                    session=session, ledger_root=ledger_root,
-                    clock=FakeClock(), api_key=KEY,
-                )
-
-            self.assertEqual(tuple(target.iterdir()), ())
-            self.assertEqual(session.calls, [])
-
     def test_direct_transport_rejects_a_foreign_ledger_layout_without_mutation(self) -> None:
         """Direct callers cannot adopt a general directory as the quota ledger."""
         with tempfile.TemporaryDirectory() as directory:
@@ -480,14 +570,12 @@ class LiveTennisTransportTests(unittest.TestCase):
             self.assertEqual(tuple(root.iterdir()), (foreign,))
             self.assertEqual(foreign.read_text(encoding="ascii"), "foreign")
 
-    def test_direct_transport_rejects_a_non_quota_stream_without_mutation(self) -> None:
-        """Only the single provider-attempt stream belongs in this ledger."""
+    def test_direct_transport_rejects_the_legacy_multi_file_layout_without_mutation(self) -> None:
+        """Migration from the retired JsonlStore layout is deliberately out of scope."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "raw").mkdir()
             (root / "derived").mkdir()
-            foreign = root / "raw" / "raw_unrelated.jsonl"
-            foreign.write_bytes(b"not provider quota data\n")
 
             with self.assertRaisesRegex(ValueError, "quota_root_layout_invalid"):
                 LiveTennisTransport(
@@ -495,19 +583,19 @@ class LiveTennisTransportTests(unittest.TestCase):
                     clock=FakeClock(), api_key=KEY,
                 )
 
-            self.assertEqual(foreign.read_bytes(), b"not provider quota data\n")
-            self.assertFalse((root / ".live_tennis_quota.lock").exists())
+            self.assertEqual(tuple((root / "raw").iterdir()), ())
+            self.assertEqual(tuple((root / "derived").iterdir()), ())
+            self.assertFalse((root / self.QUOTA_FILE).exists())
 
-    def test_direct_transport_rejects_a_symlinked_ledger_lock_without_mutation(self) -> None:
-        """The process lock must not follow a link outside the quota root."""
+    def test_direct_transport_rejects_a_symlinked_ledger_file_without_mutation(self) -> None:
+        """The retained quota file must not follow a link outside its root."""
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory).resolve()
             root = parent / "quota"
-            (root / "raw").mkdir(parents=True)
-            (root / "derived").mkdir()
-            foreign_lock = parent / "foreign.lock"
-            foreign_lock.write_bytes(b"foreign")
-            (root / ".live_tennis_quota.lock").symlink_to(foreign_lock)
+            root.mkdir()
+            foreign = parent / "foreign.jsonl"
+            foreign.write_bytes(b"foreign")
+            (root / self.QUOTA_FILE).symlink_to(foreign)
 
             with self.assertRaisesRegex(ValueError, "quota_root_layout_invalid"):
                 LiveTennisTransport(
@@ -515,97 +603,8 @@ class LiveTennisTransportTests(unittest.TestCase):
                     clock=FakeClock(), api_key=KEY,
                 )
 
-            self.assertEqual(foreign_lock.read_bytes(), b"foreign")
-            self.assertEqual(tuple((root / "raw").iterdir()), ())
-            self.assertEqual(tuple((root / "derived").iterdir()), ())
-
-    def test_replaced_lock_entry_cannot_split_quota_reservation(self) -> None:
-        """A replaced lock inode must abort before stale counting can dispatch twice."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            first_session, second_session = FakeSession(), FakeSession()
-            first = self.make_transport(root, first_session, FakeClock(), daily_budget=1)
-            second = self.make_transport(root, second_session, FakeClock(), daily_budget=1)
-            lock_path = root / ".live_tennis_quota.lock"
-            reached_root_probe = threading.Event()
-            continue_from_root_probe = threading.Event()
-            continue_after_count = threading.Event()
-            condition = threading.Condition()
-            state = {"counted": False, "done": False}
-            failures: list[Exception] = []
-            real_stat = os.stat
-            real_used_for_day = LiveTennisTransport._used_for_day
-
-            def request_first() -> None:
-                try:
-                    first.get_match("match-7")
-                except Exception as error:  # noqa: BLE001 - assertion inspects public result
-                    failures.append(error)
-                finally:
-                    with condition:
-                        state["done"] = True
-                        condition.notify_all()
-
-            worker = threading.Thread(target=request_first)
-
-            def observed_stat(path: object, *args: object, **kwargs: object) -> object:
-                if (
-                    threading.current_thread() is worker
-                    and os.fspath(path) == os.fspath(root)
-                    and kwargs.get("follow_symlinks") is False
-                    and not reached_root_probe.is_set()
-                ):
-                    reached_root_probe.set()
-                    continue_from_root_probe.wait()
-                return real_stat(path, *args, **kwargs)
-
-            def observed_used_for_day(ledger: object, utc_day: str) -> int:
-                count = real_used_for_day(ledger, utc_day)  # type: ignore[arg-type]
-                if threading.current_thread() is worker:
-                    with condition:
-                        state["counted"] = True
-                        condition.notify_all()
-                    continue_after_count.wait()
-                return count
-
-            try:
-                with (
-                    patch(
-                        "inci_shadow_lab.live_tennis_transport.os.stat",
-                        side_effect=observed_stat,
-                    ),
-                    patch.object(
-                        LiveTennisTransport,
-                        "_used_for_day",
-                        side_effect=observed_used_for_day,
-                    ),
-                ):
-                    worker.start()
-                    self.assertTrue(reached_root_probe.wait(timeout=2))
-                    lock_path.unlink()
-                    lock_path.write_bytes(b"")
-                    continue_from_root_probe.set()
-                    with condition:
-                        self.assertTrue(condition.wait_for(
-                            lambda: state["counted"] or state["done"],
-                            timeout=2,
-                        ))
-                    second.get_match("match-7")
-                    continue_after_count.set()
-                    worker.join(timeout=2)
-            finally:
-                continue_from_root_probe.set()
-                continue_after_count.set()
-                worker.join(timeout=2)
-
-            self.assertFalse(worker.is_alive())
-            self.assertEqual(len(first_session.calls) + len(second_session.calls), 1)
-            self.assertEqual(len(failures), 1)
-            self.assertRegex(str(failures[0]), "quota_root_layout_invalid")
-            stream = root / "raw" / "raw_live_tennis_quota_attempts.jsonl"
-            rows = stream.read_bytes().splitlines()
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(json.loads(rows[0])["record"]["sequence"], 1)
+            self.assertEqual(foreign.read_bytes(), b"foreign")
+            self.assertTrue((root / self.QUOTA_FILE).is_symlink())
 
     def test_api_key_comes_from_supported_environment_names(self) -> None:
         """Ignoring the documented environment names would silently disable authenticated collection."""

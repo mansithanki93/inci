@@ -167,18 +167,17 @@ def _quota_ledger_root(
     checked_paths = (
         (provider_state_root, False), (quota_root, True),
     ) if provider_state_root is not None else ((quota_root, True),)
-    lexical_root = resolved_root = quota_root
+    lexical_root = quota_root
     for candidate, is_final in checked_paths:
         lexical_candidate, resolved_candidate = _path_forms(candidate)
         if is_final:
-            lexical_root, resolved_root = lexical_candidate, resolved_candidate
+            lexical_root = lexical_candidate
         if (
             _paths_overlap(lexical_candidate, workspace_forms[0])
             or _paths_overlap(resolved_candidate, workspace_forms[1])
         ):
             raise ValueError("quota_root_overlaps_runtime_input")
-    validate_live_tennis_ledger_root(lexical_root)
-    return resolved_root
+    return validate_live_tennis_ledger_root(lexical_root)
 
 
 def _book_pair(kalshi: object, binding: object) -> tuple[object, object]:
