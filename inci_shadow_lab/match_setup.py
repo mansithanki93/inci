@@ -14,7 +14,7 @@ import shutil
 import stat
 import tempfile
 
-from .canonical import digest, record_id
+from .canonical import digest, record_id, to_primitive
 from .contracts import Binding
 from .kalshi_public import (
     KalshiMarket,
@@ -67,6 +67,7 @@ _MANIFEST_PATH = "run-manifest.json"
 _APPROVALS_PATH = "approvals"
 _CURRENT_APPROVAL_PATH = "current-approval.json"
 _STATE_IDENTITY_PATH = "identity.json"
+_POINTER_STAGE_PATH = ".stage-pointer"
 _POLL_INTERVAL_SECONDS = 30
 _WORKSPACE_MANIFEST_FIELDS = frozenset({
     "record_id", "manifest_digest", "proposal_digest", "binding_digest",
@@ -87,6 +88,19 @@ _STATE_IDENTITY_FIELDS = frozenset({
     "record_id", "identity_digest", "manifest_digest", "proposal_digest",
     "binding_digest", "prematch_digest", "adaptive_digest", "trade_digest",
     "state_digest",
+})
+_RUNTIME_JOURNAL_STREAMS = frozenset({
+    "raw_score_observations", "raw_score_gaps", "raw_market_books",
+    "raw_kalshi_markets", "raw_terminal_evidence", "raw_terminal_payloads",
+    "derived_transitions", "derived_actions", "derived_fills",
+    "derived_horizon_labels", "derived_settlement_labels", "derived_artifacts",
+    "derived_adaptive_predictions", "derived_bindings", "derived_runtime_configs",
+    "derived_broker_runs", "derived_terminals", "derived_reconciliation_intents",
+    "derived_reconciliation_completions", "derived_match_manifests",
+    "derived_decision_contexts", "derived_decision_intents",
+    "derived_decision_completions", "derived_execution_intents",
+    "derived_execution_completions", "derived_trade_predictors",
+    "derived_trade_predictions",
 })
 
 
@@ -773,7 +787,74 @@ def _workspace_entries(root: Path, *, approved: bool) -> None:
         _digest_text(entry.name, "approval_generation")
 
 
-def _validate_state_root(state_root: Path, manifest: WorkspaceManifest) -> None:
+def _validate_runtime_journal(
+    state_root: Path,
+    binding: Binding,
+    prematch: PrematchArtifact,
+    adaptive: AdaptiveArtifact,
+    trade_value: TradeValueArtifact,
+) -> None:
+    from .replay import ReplayVerifier
+    from .store import JsonlStore
+
+    try:
+        ReplayVerifier(state_root).verify()
+    except ValueError as error:
+        raise ValueError("workspace_runtime_journal_invalid") from error
+    expected_binding = to_primitive(binding)
+    expected_pins = (
+        ("adaptive", adaptive.artifact_digest),
+        ("prematch", prematch.artifact_digest),
+        ("trade_value", trade_value.artifact_digest),
+    )
+    expected_artifacts = {
+        "adaptive": adaptive,
+        "prematch": prematch,
+        "trade_value": trade_value,
+    }
+    with JsonlStore(state_root) as store:
+        bindings = tuple(store.records("derived_bindings"))
+        artifacts = tuple(store.records("derived_artifacts"))
+        manifests = tuple(store.records("derived_match_manifests"))
+    if len(bindings) != 1 or bindings[0] != expected_binding:
+        raise ValueError("workspace_runtime_binding_mismatch")
+    observed_artifacts: dict[str, dict[str, object]] = {}
+    for row in artifacts:
+        kind = row.get("kind")
+        if type(kind) is not str or kind in observed_artifacts:
+            raise ValueError("workspace_runtime_artifact_mismatch")
+        observed_artifacts[kind] = row
+    if set(observed_artifacts) != set(expected_artifacts):
+        raise ValueError("workspace_runtime_artifact_mismatch")
+    for kind, expected in expected_artifacts.items():
+        row = observed_artifacts[kind]
+        if (
+            row.get("artifact_digest") != expected.artifact_digest
+            or row.get("artifact") != to_primitive(expected)
+        ):
+            raise ValueError("workspace_runtime_artifact_mismatch")
+    if len(manifests) != 1:
+        raise ValueError("workspace_runtime_manifest_mismatch")
+    runtime_manifest = manifests[0]
+    stored_pins = runtime_manifest.get("artifact_digests")
+    if (
+        runtime_manifest.get("match_id") != binding.match_id
+        or runtime_manifest.get("binding_digest") != digest("binding_record", binding)
+        or type(stored_pins) is not list
+        or any(type(pair) is not list or len(pair) != 2 for pair in stored_pins)
+        or tuple((pair[0], pair[1]) for pair in stored_pins) != expected_pins
+    ):
+        raise ValueError("workspace_runtime_manifest_mismatch")
+
+
+def _validate_state_root(
+    state_root: Path,
+    manifest: WorkspaceManifest,
+    binding: Binding,
+    prematch: PrematchArtifact,
+    adaptive: AdaptiveArtifact,
+    trade_value: TradeValueArtifact,
+) -> None:
     from .operator_io import load_state_identity
     from .store import JsonlStore
 
@@ -799,8 +880,16 @@ def _validate_state_root(state_root: Path, manifest: WorkspaceManifest) -> None:
             for child in children
         ):
             raise ValueError("workspace_state_invalid")
+        if any(child.stem not in _RUNTIME_JOURNAL_STREAMS for child in children):
+            raise ValueError("workspace_state_stream_invalid")
     with JsonlStore(state_root):
         pass
+    if any(
+        child.stat().st_size > 0
+        for name in ("raw", "derived")
+        for child in entries[name].iterdir()
+    ):
+        _validate_runtime_journal(state_root, binding, prematch, adaptive, trade_value)
 
 
 def _validate_approved_workspace(
@@ -881,7 +970,9 @@ def _load_approval_generation(
     trade_value = load_trade_value_artifact(_confined_path(generation_root, manifest.trade_path, "trade"))
     state_root = _confined_path(generation_root, manifest.state_path, "state")
     _validate_approved_workspace(manifest, proposal, binding, prematch, adaptive, trade_value)
-    _validate_state_root(state_root, manifest)
+    _validate_state_root(
+        state_root, manifest, binding, prematch, adaptive, trade_value,
+    )
     if expected_pointer is not None and (
         expected_pointer.manifest_digest != manifest.manifest_digest
         or expected_pointer.proposal_digest != manifest.proposal_digest
@@ -963,6 +1054,19 @@ def _fsync_directory(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _pointer_stage_directory(root: Path) -> Path:
+    approvals = _approval_directory(root)
+    stage = approvals / _POINTER_STAGE_PATH
+    try:
+        metadata = stage.lstat()
+        if not stat.S_ISDIR(metadata.st_mode) or stage.is_symlink():
+            raise ValueError("pointer_stage_invalid")
+    except FileNotFoundError:
+        stage.mkdir()
+        _fsync_directory(approvals)
+    return stage
 
 
 @contextmanager
@@ -1065,6 +1169,10 @@ def approve_proposal(
             _stage_generation(
                 root, proposal, binding, prematch, adaptive, trade_value, manifest,
             )
-        write_operator_json(pointer_path, ApprovalPointer.create(manifest))
+        write_operator_json(
+            pointer_path,
+            ApprovalPointer.create(manifest),
+            temporary_directory=_pointer_stage_directory(root),
+        )
         _fsync_directory(root)
         return manifest

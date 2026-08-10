@@ -111,7 +111,12 @@ def _kind(value: object) -> str:
     raise OperatorJsonError("operator_json_type_unsupported")
 
 
-def write_operator_json(path: Path | str, value: object) -> None:
+def write_operator_json(
+    path: Path | str,
+    value: object,
+    *,
+    temporary_directory: Path | str | None = None,
+) -> None:
     """Atomically write one typed value with an independent envelope digest."""
     kind = _kind(value)
     payload = to_primitive(value)
@@ -125,7 +130,17 @@ def write_operator_json(path: Path | str, value: object) -> None:
     encoded = canonical_json_bytes(envelope) + b"\n"
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    stage_parent = target.parent if temporary_directory is None else Path(temporary_directory)
+    try:
+        if (
+            not stage_parent.is_dir()
+            or stage_parent.is_symlink()
+            or stage_parent.stat().st_dev != target.parent.stat().st_dev
+        ):
+            raise OperatorJsonError("operator_json_stage_invalid")
+    except OSError as error:
+        raise OperatorJsonError("operator_json_stage_invalid") from error
+    descriptor, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=stage_parent)
     stage = Path(name)
     try:
         with os.fdopen(descriptor, "wb") as stream:

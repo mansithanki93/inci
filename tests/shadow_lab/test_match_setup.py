@@ -114,6 +114,42 @@ def canonical_envelope_with_payload(path: Path, payload: dict[str, object]) -> N
     path.write_bytes(canonical_json_bytes(envelope) + b"\n")
 
 
+def populate_runtime_journal(approved: object) -> None:
+    """Persist one replayable runtime start using the approved immutable inputs."""
+    from inci_shadow_lab.labels import HorizonLabeler, SettlementLabeler
+    from inci_shadow_lab.paper_broker import PaperBroker
+    from inci_shadow_lab.runtime import ShadowRuntime
+
+    binding = approved.binding  # type: ignore[union-attr]
+    proposal_value = approved.proposal  # type: ignore[union-attr]
+    state_root = approved.state_root  # type: ignore[union-attr]
+    runtime = ShadowRuntime(
+        store=JsonlStore(state_root),
+        binding=binding,
+        prematch_artifact=approved.prematch,  # type: ignore[union-attr]
+        adaptive_artifact=approved.adaptive,  # type: ignore[union-attr]
+        trade_value_artifact=approved.trade_value,  # type: ignore[union-attr]
+        broker=PaperBroker(latency=timedelta(0), max_staleness=timedelta(seconds=5)),
+        horizon_labeler=HorizonLabeler(max_lateness=timedelta(seconds=5)),
+        settlement_labeler=SettlementLabeler(),
+        sleep=lambda _seconds: None,
+        clock=lambda: binding.scheduled_at + timedelta(seconds=1),
+    )
+    runtime.start(LiveTennisMatch(
+        binding.match_id,
+        proposal_value.tour.lower(),
+        binding.player_a_id,
+        binding.player_a_name,
+        binding.player_b_id,
+        binding.player_b_name,
+        3,
+        "live",
+        proposal_value.surface.lower(),
+        binding.scheduled_at,
+    ))
+    runtime.store.close()
+
+
 class MatchProposalTests(unittest.TestCase):
     def test_create_binds_exact_identity_orientation_and_neutral_paper_metadata(self) -> None:
         """Changing any reviewed identity must produce a different fail-closed proposal."""
@@ -406,7 +442,7 @@ class ProposalApprovalTests(unittest.TestCase):
             write_operator_json(workspace / "proposal.json", value)
             original = write_operator_json
 
-            def fail_pointer(path: Path | str, typed_value: object) -> None:
+            def fail_pointer(path: Path | str, typed_value: object, **_kwargs: object) -> None:
                 if Path(path).name == "current-approval.json":
                     raise OSError("injected pointer failure")
                 original(path, typed_value)
@@ -418,6 +454,47 @@ class ProposalApprovalTests(unittest.TestCase):
             self.assertTrue(any((workspace / "approvals").iterdir()))
             with self.assertRaises(ValueError):
                 load_approved_workspace(workspace)
+            self.assertEqual(
+                approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at).reviewed_by,
+                "reviewer-17",
+            )
+
+    def test_pointer_temp_crash_does_not_pollute_the_workspace_root_or_block_retry(self) -> None:
+        """A pre-rename pointer temp must be internal and an identical retry must commit it."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            original_mkstemp = tempfile.mkstemp
+            original_replace = os.replace
+            original_unlink = Path.unlink
+            staged: list[Path] = []
+
+            def capture_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+                descriptor, name = original_mkstemp(*args, **kwargs)
+                staged.append(Path(name))
+                return descriptor, name
+
+            def fail_pointer_commit(source: Path | str, target: Path | str) -> None:
+                if Path(target) == workspace / "current-approval.json":
+                    raise OSError("injected pointer pre-rename crash")
+                original_replace(source, target)
+
+            def preserve_pointer_temp(path: Path, *args: object, **kwargs: object) -> None:
+                if staged and path == staged[-1]:
+                    raise OSError("injected crash cleanup loss")
+                original_unlink(path, *args, **kwargs)
+
+            with (
+                patch("inci_shadow_lab.operator_io.tempfile.mkstemp", side_effect=capture_mkstemp),
+                patch("inci_shadow_lab.operator_io.os.replace", side_effect=fail_pointer_commit),
+                patch("pathlib.Path.unlink", new=preserve_pointer_temp),
+            ):
+                with self.assertRaisesRegex(OSError, "injected pointer pre-rename crash"):
+                    approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            self.assertTrue(staged[-1].exists())
+            self.assertNotEqual(staged[-1].parent, workspace)
             self.assertEqual(
                 approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at).reviewed_by,
                 "reviewer-17",
@@ -485,8 +562,8 @@ class ProposalApprovalTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_approved_workspace(first_workspace)
 
-    def test_state_identity_stays_valid_when_runtime_evidence_grows(self) -> None:
-        """Append-only runtime evidence must not change the immutable approval identity."""
+    def test_state_identity_stays_valid_when_replayable_runtime_evidence_grows(self) -> None:
+        """Replayable runtime evidence must not change the immutable approval identity."""
         reviewed_at = PREPARED + timedelta(minutes=1)
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory) / "match-41"
@@ -494,9 +571,57 @@ class ProposalApprovalTests(unittest.TestCase):
             write_operator_json(workspace / "proposal.json", value)
             manifest = approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
             approved = load_approved_workspace(workspace)
-            with JsonlStore(approved.state_root) as store:
-                self.assertTrue(store.append("raw_runtime", {"record_id": "runtime-1", "kind": "tick"}))
+            populate_runtime_journal(approved)
             self.assertEqual(load_approved_workspace(workspace).manifest.state_digest, manifest.state_digest)
+
+    def test_workspace_loader_rejects_mixed_local_and_foreign_runtime_evidence(self) -> None:
+        """The local sentinel cannot make another approval's derived evidence admissible."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_workspace = root / "match-41-a"
+            second_workspace = root / "match-41-b"
+            value = proposal()
+            write_operator_json(first_workspace / "proposal.json", value)
+            write_operator_json(second_workspace / "proposal.json", value)
+            approve_proposal(first_workspace, value.proposal_digest, "reviewer-a", reviewed_at)
+            approve_proposal(second_workspace, value.proposal_digest, "reviewer-b", reviewed_at)
+            first = load_approved_workspace(first_workspace)
+            second = load_approved_workspace(second_workspace)
+            populate_runtime_journal(first)
+            populate_runtime_journal(second)
+            shutil.rmtree(first.state_root / "derived")
+            shutil.copytree(second.state_root / "derived", first.state_root / "derived")
+            with self.assertRaises(ValueError):
+                load_approved_workspace(first_workspace)
+
+    def test_workspace_loader_rejects_runtime_evidence_without_its_binding(self) -> None:
+        """Any nonempty runtime journal must retain the replay verifier's binding root."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            approved = load_approved_workspace(workspace)
+            populate_runtime_journal(approved)
+            (approved.state_root / "derived" / "derived_bindings.jsonl").unlink()
+            with self.assertRaises(ValueError):
+                load_approved_workspace(workspace)
+
+    def test_workspace_loader_rejects_unknown_runtime_evidence_streams(self) -> None:
+        """The approval boundary must not silently admit an unreplayed journal stream."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
+            approved = load_approved_workspace(workspace)
+            with JsonlStore(approved.state_root) as store:
+                self.assertTrue(store.append("derived_unknown", {"record_id": "unknown-1"}))
+            with self.assertRaises(ValueError):
+                load_approved_workspace(workspace)
 
     def test_typed_proposal_loader_rejects_semantic_but_noncanonical_timestamps(self) -> None:
         """A digest-valid timestamp spelling must still be the one canonical spelling on disk."""

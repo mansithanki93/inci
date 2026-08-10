@@ -153,3 +153,58 @@ Both exited 0 with no diagnostics.
 None. The persistent lock file is intentionally retained as an empty regular
 file after release; it contains no approval data and scopes future approvals
 to the same workspace.
+
+## Fix round 2 — remaining review findings
+
+### RED
+
+The new focused regressions failed before this round's implementation:
+
+- an injected pre-rename pointer-write crash left
+  `.current-approval.json.*.tmp` in the strict workspace root;
+- retaining the local immutable state sentinel while replacing runtime journal
+  evidence from another approval loaded successfully;
+- a nonempty journal without `derived_bindings`, and an unknown journal stream,
+  also loaded successfully.
+
+### GREEN
+
+- `write_operator_json` now accepts a validated same-filesystem temporary
+  directory. Approval pointer publication uses the internal
+  `approvals/.stage-pointer` directory, so a crash before pointer rename cannot
+  pollute the canonical workspace root. The retry test preserves an actual
+  pointer temporary artifact and verifies that an identical retry commits.
+- Nonempty state journals now accept only the known shadow-runtime streams,
+  are replay-verified, and must contain exactly the selected approval's
+  canonical binding, three canonical artifacts, and one runtime manifest with
+  matching runtime binding digest, match ID, and ordered artifact pins. Empty
+  freshly approved state remains valid.
+- Added regressions for pointer-temp crash/retry, replayable evidence growth,
+  mixed local/foreign derived evidence while retaining the local sentinel,
+  missing runtime binding, and unknown evidence streams.
+
+### Verification
+
+```sh
+.venv/bin/python -m unittest tests.shadow_lab.test_match_setup.ProposalApprovalTests -v
+```
+
+Result: **17 tests passed**.
+
+```sh
+.venv/bin/python -m unittest discover -s tests/shadow_lab -t .
+```
+
+Result: **352 tests passed**.
+
+```sh
+.venv/bin/python -m compileall -q inci_shadow_lab tests/shadow_lab
+git diff --check
+```
+
+Both exited 0 with no diagnostics.
+
+### Concerns
+
+None. Runtime-state validation remains local and replay-only; it introduces no
+provider I/O, authenticated Kalshi access, or order capability.
