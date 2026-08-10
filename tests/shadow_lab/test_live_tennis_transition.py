@@ -93,7 +93,10 @@ class LiveTennisNormalizationTests(unittest.TestCase):
         self.assertEqual((enrolled.status, enrolled.main_draw, enrolled.singles, enrolled.best_of), ("upcoming", True, True, 3))
         self.assertEqual(enrolled.match.scheduled_at, datetime(2026, 8, 7, 11, 0, tzinfo=UTC))
         self.assertIsNone(normalize_match(upcoming))
-        self.assertIsNone(normalize_enrollment_match(match_payload(status="live")))
+        live_enrollment = normalize_enrollment_match(match_payload(status="live"))
+        self.assertIsNotNone(live_enrollment)
+        assert live_enrollment is not None
+        self.assertEqual(live_enrollment.status, "live")
         for invalid in (
             match_payload(tour="itf", status="upcoming"),
             match_payload(is_doubles=True, status="upcoming"),
@@ -104,6 +107,18 @@ class LiveTennisNormalizationTests(unittest.TestCase):
         ):
             with self.subTest(payload=invalid):
                 self.assertIsNone(normalize_enrollment_match(invalid))
+
+    def test_enrollment_proof_has_no_public_generic_match_wrapper_or_constructor(self) -> None:
+        """A caller must not self-assert main-draw/singles eligibility around a generic match."""
+        generic = LiveTennisMatch(
+            "match-123", "atp", "player-a", "Player A", "player-b", "Player B",
+            3, "upcoming", "hard", RECEIVED + timedelta(hours=1),
+        )
+        self.assertFalse(hasattr(EnrollmentMatch, "create"))
+        with self.assertRaises(TypeError):
+            EnrollmentMatch(  # type: ignore[call-arg]
+                generic, "a" * 64, True, True, 3, "upcoming", "b" * 64,
+            )
 
     def test_match_normalization_accepts_only_atp_wta_singles_explicit_bo3(self) -> None:
         """Relaxing enrolment would admit unsupported tennis into the research set."""

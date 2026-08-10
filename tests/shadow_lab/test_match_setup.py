@@ -136,6 +136,12 @@ class MatchProposalTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             proposal(enrollment=live)
+        live_payload = enrollment_payload(status="live")
+        live_enrollment = normalize_enrollment_match(live_payload)
+        self.assertIsNotNone(live_enrollment)
+        assert live_enrollment is not None
+        with self.assertRaises(ValueError):
+            proposal(enrollment=live_enrollment)
 
     def test_round_trip_rejects_missing_false_or_forged_enrollment_eligibility(self) -> None:
         """Removing the provider-bound main-draw/singles proof would admit a generic match shape."""

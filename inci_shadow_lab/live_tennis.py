@@ -16,7 +16,7 @@ _UTC = timezone.utc
 _POINTS = frozenset({"0", "15", "30", "40", "AD"})
 _ELIGIBLE_TOURS = frozenset({"atp", "wta"})
 _RUNTIME_STATUSES = frozenset({"live", "completed"})
-_ENROLLMENT_STATUSES = frozenset({"upcoming"})
+_ENROLLMENT_STATUSES = frozenset({"upcoming", "live"})
 _MATCH_STATUSES = _RUNTIME_STATUSES | _ENROLLMENT_STATUSES
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -131,9 +131,9 @@ class LiveTennisMatch:
         return (self.match_id, self.tour, self.surface, self.player_a_id, self.player_b_id, self.best_of, self.scheduled_at)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class EnrollmentMatch:
-    """A source-bound proof that one match was eligible for pre-start setup."""
+    """A source-bound eligibility proof produced only by provider normalization."""
 
     match: LiveTennisMatch
     source_digest: str
@@ -143,39 +143,53 @@ class EnrollmentMatch:
     status: str
     eligibility_digest: str
 
-    @classmethod
-    def create(cls, *, match: LiveTennisMatch, source_digest: str) -> "EnrollmentMatch":
-        values = cls._payload(
-            match=match, source_digest=source_digest, main_draw=True, singles=True,
-            best_of=3, status="upcoming",
-        )
-        fields = {name: value for name, value in values.items() if name != "version"}
-        return cls(eligibility_digest=digest("live_tennis_enrollment_v1", values), **fields)
 
-    @staticmethod
-    def _payload(**values: object) -> dict[str, object]:
-        return {"version": "live-tennis-enrollment-v1", **values}
 
-    def __post_init__(self) -> None:
-        if (
-            type(self.match) is not LiveTennisMatch
-            or type(self.source_digest) is not str
-            or _SHA256.fullmatch(self.source_digest) is None
-            or self.main_draw is not True
-            or self.singles is not True
-            or type(self.best_of) is not int
-            or self.best_of != 3
-            or self.status != "upcoming"
-            or self.match.status != "upcoming"
-            or self.match.best_of != self.best_of
-        ):
-            raise ValueError("enrollment_match_invalid")
-        payload = self._payload(
-            match=self.match, source_digest=self.source_digest, main_draw=self.main_draw,
-            singles=self.singles, best_of=self.best_of, status=self.status,
-        )
-        if self.eligibility_digest != digest("live_tennis_enrollment_v1", payload):
-            raise ValueError("enrollment_match_proof_invalid")
+def _enrollment_payload(
+    *, match: LiveTennisMatch, source_digest: str, main_draw: bool, singles: bool,
+    best_of: int, status: str,
+) -> dict[str, object]:
+    return {
+        "version": "live-tennis-enrollment-v1", "match": match,
+        "source_digest": source_digest, "main_draw": main_draw, "singles": singles,
+        "best_of": best_of, "status": status,
+    }
+
+
+def _restore_enrollment_match(
+    *, match: object, source_digest: object, main_draw: object, singles: object,
+    best_of: object, status: object, eligibility_digest: object,
+) -> EnrollmentMatch:
+    """Restore only an exact serialized enrollment proof; not a public constructor."""
+    if (
+        type(match) is not LiveTennisMatch
+        or type(source_digest) is not str
+        or _SHA256.fullmatch(source_digest) is None
+        or main_draw is not True
+        or singles is not True
+        or type(best_of) is not int
+        or best_of != 3
+        or type(status) is not str
+        or status not in _ENROLLMENT_STATUSES
+        or match.status != status
+        or match.best_of != best_of
+        or type(eligibility_digest) is not str
+    ):
+        raise ValueError("enrollment_match_invalid")
+    payload = _enrollment_payload(
+        match=match, source_digest=source_digest, main_draw=True, singles=True,
+        best_of=3, status=status,
+    )
+    if eligibility_digest != digest("live_tennis_enrollment_v1", payload):
+        raise ValueError("enrollment_match_proof_invalid")
+    enrollment = object.__new__(EnrollmentMatch)
+    for name, value in (
+        ("match", match), ("source_digest", source_digest), ("main_draw", True),
+        ("singles", True), ("best_of", 3), ("status", status),
+        ("eligibility_digest", eligibility_digest),
+    ):
+        object.__setattr__(enrollment, name, value)
+    return enrollment
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,13 +280,21 @@ def normalize_enrollment_match(
     *,
     qualifying_policy: Callable[[Mapping[str, object]], bool] | None = None,
 ) -> EnrollmentMatch | None:
-    """Return a source-bound proof for an upcoming ATP/WTA main-draw singles BO3 match."""
+    """Return a source-bound proof for an upcoming/live ATP/WTA main-draw singles BO3 match."""
     match = _normalize_match(payload, statuses=_ENROLLMENT_STATUSES, qualifying_policy=qualifying_policy)
     if match is None:
         return None
     try:
         source_digest = digest("live_tennis_enrollment_source_v1", payload)
-        return EnrollmentMatch.create(match=match, source_digest=source_digest)
+        payload = _enrollment_payload(
+            match=match, source_digest=source_digest, main_draw=True, singles=True,
+            best_of=3, status=match.status,
+        )
+        return _restore_enrollment_match(
+            match=match, source_digest=source_digest, main_draw=True, singles=True,
+            best_of=3, status=match.status,
+            eligibility_digest=digest("live_tennis_enrollment_v1", payload),
+        )
     except (TypeError, ValueError):
         return None
 

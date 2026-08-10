@@ -143,3 +143,63 @@ OK
 ### Review-fix commit
 
 `Harden proposal enrollment proof`
+
+## Review fix round 2
+
+### RED
+
+Command:
+
+```sh
+.venv/bin/python -m unittest \
+  tests.shadow_lab.test_live_tennis_transition.LiveTennisNormalizationTests.test_enrollment_normalization_allows_upcoming_without_relaxing_runtime_match_normalization \
+  tests.shadow_lab.test_live_tennis_transition.LiveTennisNormalizationTests.test_enrollment_proof_has_no_public_generic_match_wrapper_or_constructor \
+  tests.shadow_lab.test_match_setup.MatchProposalTests.test_proposal_requires_upcoming_enrollment_proof_not_a_generic_live_match
+```
+
+Output before this fix:
+
+```text
+FAIL: live enrollment was rejected
+FAIL: EnrollmentMatch.create was publicly present
+FAIL: generic/direct EnrollmentMatch construction was possible
+```
+
+### Fix
+
+- Corrected the normalization contract: eligible `upcoming` **and** `live`
+  payloads normalize to an enrollment proof; runtime `normalize_match` still
+  rejects `upcoming`.
+- Disabled direct `EnrollmentMatch` initialization and removed its public
+  generic-match factory. The normalizer computes the source digest from the
+  original provider mapping and creates the immutable proof through a
+  module-private validated restoration path.
+- `MatchProposal.create` continues to require `EnrollmentMatch`, but now
+  rejects any non-`upcoming` proof, so a live match can never become a
+  pre-start proposal.
+
+### GREEN and verification
+
+Command:
+
+```sh
+.venv/bin/python -m unittest tests.shadow_lab.test_match_setup tests.shadow_lab.test_live_tennis_transition && \
+  .venv/bin/python -m compileall -q inci_shadow_lab tests/shadow_lab && \
+  git diff --check
+```
+
+Output:
+
+```text
+..................
+----------------------------------------------------------------------
+Ran 18 tests in 0.004s
+
+OK
+```
+
+`compileall` and `git diff --check` exited 0 with no additional output.
+
+### Review-fix commit
+
+`Restrict enrollment proof construction`

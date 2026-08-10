@@ -15,7 +15,7 @@ from .kalshi_public import (
     SettlementState,
     validate_market_evidence,
 )
-from .live_tennis import EnrollmentMatch, LiveTennisMatch
+from .live_tennis import EnrollmentMatch, LiveTennisMatch, _restore_enrollment_match
 
 
 _UTC = timezone.utc
@@ -122,7 +122,7 @@ def _enrollment_from_dict(value: object) -> EnrollmentMatch:
             surface=match_row["surface"],
             scheduled_at=_datetime(match_row["scheduled_at"], "proposal_enrollment_scheduled_at"),
         )
-        return EnrollmentMatch(
+        return _restore_enrollment_match(
             match=match, source_digest=row["source_digest"], main_draw=row["main_draw"],
             singles=row["singles"], best_of=row["best_of"], status=row["status"],
             eligibility_digest=row["eligibility_digest"],
@@ -217,6 +217,8 @@ class MatchProposal:
         if type(self.enrollment) is not EnrollmentMatch:
             raise ValueError("proposal_enrollment_invalid")
         match = self.enrollment.match
+        if self.enrollment.status != "upcoming" or match.status != "upcoming":
+            raise ValueError("proposal_not_upcoming")
         if self.tour not in {"ATP", "WTA"} or self.surface not in {"HARD", "CLAY", "GRASS"}:
             raise ValueError("proposal_scope_invalid")
         if (
