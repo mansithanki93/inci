@@ -36,7 +36,7 @@ GET-only, needs no key, and ignores ambient `KALSHI_*` variables.
 pip install requests cryptography
 python tests.py
 python bot.py --list-sports
-python bot.py --sports Tennis,Basketball
+python bot.py --sports Tennis
 python bot.py --check
 python analyze.py logs/ticks_v6_<YYYYMMDD>_<session-id>.csv
 ```
