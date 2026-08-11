@@ -262,13 +262,15 @@ class KalshiPublicTransportTests(unittest.TestCase):
         )
 
         # Production open markets currently emit result="" rather than omitting the field.
-        blank_result, _session = self.make_transport(FakeResponse(payload=market_payload(
-            status="active", result="",
-        )))
-        self.assertEqual(
-            blank_result.get_market("KXTENNIS-26AUG07-PLAYERA").settlement.state,
-            SettlementState.UNRESOLVED,
-        )
+        for blank in ("", "   "):
+            with self.subTest(result=repr(blank)):
+                blank_result, _session = self.make_transport(FakeResponse(payload=market_payload(
+                    status="active", result=blank,
+                )))
+                self.assertEqual(
+                    blank_result.get_market("KXTENNIS-26AUG07-PLAYERA").settlement.state,
+                    SettlementState.UNRESOLVED,
+                )
 
     def test_retains_determined_disputed_and_amended_revisions_as_unresolved(self) -> None:
         """A lifecycle revision can retain prior settlement fields but is never an authoritative payout."""

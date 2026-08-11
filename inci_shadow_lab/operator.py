@@ -545,8 +545,18 @@ def collect(
             effective_poll_count = (
                 remaining_polls if poll_count is None else poll_count
             )
-            match = normalize_match(live.get_match(binding.match_id))  # type: ignore[attr-defined]
+            raw_match = live.get_match(binding.match_id)  # type: ignore[attr-defined]
+            match = normalize_match(raw_match)
             if match is None:
+                from .live_tennis import normalize_enrollment_match
+
+                enrolled = normalize_enrollment_match(raw_match)
+                if (
+                    enrolled is not None
+                    and enrolled.match.match_id == binding.match_id
+                    and enrolled.status == "upcoming"
+                ):
+                    raise ValueError("provider_match_not_live")
                 raise ValueError("provider_match_not_eligible")
             runtime = _runtime(
                 store=store, binding=binding, prematch=prematch, adaptive=adaptive,

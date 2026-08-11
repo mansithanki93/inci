@@ -54,18 +54,48 @@ class KalshiClient:
         if not self.cfg.api_key_id:
             raise schemas.SchemaError(
                 "authenticated request requires KALSHI_API_KEY_ID")
-        if not self.cfg.private_key_path:
-            raise schemas.SchemaError(
-                "authenticated request requires KALSHI_PRIVATE_KEY_PATH")
+        pem_bytes = self._private_key_pem_bytes()
         try:
-            with open(self.cfg.private_key_path, "rb") as handle:
-                self._private_key = serialization.load_pem_private_key(
-                    handle.read(), password=None)
+            self._private_key = serialization.load_pem_private_key(
+                pem_bytes, password=None)
         except Exception as error:
+            source = (
+                "KALSHI_PRIVATE_KEY_PEM"
+                if not self.cfg.private_key_path
+                else self.cfg.private_key_path
+            )
             raise schemas.SchemaError(
                 "authenticated request could not load private key from "
-                f"{self.cfg.private_key_path!r}: "
+                f"{source!r}: "
                 f"{type(error).__name__}: {error}") from error
+
+    def _private_key_pem_bytes(self) -> bytes:
+        """Prefer the key file; fall back to injected PEM env for cloud shells."""
+        import os
+
+        path = str(getattr(self.cfg, "private_key_path", "") or "").strip()
+        if path:
+            try:
+                with open(path, "rb") as handle:
+                    data = handle.read()
+                if data.strip():
+                    return data
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                raise schemas.SchemaError(
+                    "authenticated request could not read private key from "
+                    f"{path!r}: {type(error).__name__}: {error}") from error
+        pem = os.environ.get("KALSHI_PRIVATE_KEY_PEM", "")
+        if isinstance(pem, str) and pem.strip():
+            return pem.encode("utf-8")
+        if path:
+            raise schemas.SchemaError(
+                "authenticated request requires readable "
+                f"KALSHI_PRIVATE_KEY_PATH ({path!r}) or KALSHI_PRIVATE_KEY_PEM")
+        raise schemas.SchemaError(
+            "authenticated request requires KALSHI_PRIVATE_KEY_PATH "
+            "or KALSHI_PRIVATE_KEY_PEM")
 
     def _sign(self, method, path):
         ts = str(int(time.time() * 1000))

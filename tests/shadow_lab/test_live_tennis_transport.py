@@ -236,6 +236,7 @@ class LiveTennisTransportTests(unittest.TestCase):
                 self.assertEqual(headers, {
                     "Accept": "application/json",
                     "Authorization": f"Bearer {KEY}",
+                    "X-API-Key": KEY,
                     "User-Agent": "inci-shadow-lab/live-tennis",
                 })
                 self.assertEqual(timeout, REQUEST_TIMEOUT_S)
@@ -494,6 +495,8 @@ class LiveTennisTransportTests(unittest.TestCase):
         """Accepting an unbounded or redirected response could expose credentials or malformed evidence."""
         cases = (
             ("redirect", FakeResponse(302), "live_tennis_redirect_refused"),
+            ("unauthorized", FakeResponse(401), "live_tennis_unauthorized"),
+            ("forbidden", FakeResponse(403), "live_tennis_unauthorized"),
             ("html", FakeResponse(headers={"Content-Type": "text/html"}), "live_tennis_content_type_invalid"),
             (
                 "oversized",
@@ -508,6 +511,46 @@ class LiveTennisTransportTests(unittest.TestCase):
                     client.get_match("match-7")
                 self.assertNotIn(KEY, str(raised.exception))
                 self.assertNotIn("Authorization", str(raised.exception))
+
+    def test_unwraps_single_object_data_envelope_for_match_and_score(self) -> None:
+        """Provider single-resource responses may wrap the object under data."""
+        with tempfile.TemporaryDirectory() as directory:
+            match_body = {
+                "data": {
+                    "id": "match-7",
+                    "status": "live",
+                    "tour": "atp",
+                    "format": "BO3",
+                    "is_doubles": False,
+                    "surface": "hard",
+                    "scheduled_time": "2026-08-11T16:30:00Z",
+                    "players": {
+                        "p1": {"id": 1, "name": "Ada Ace"},
+                        "p2": {"id": 2, "name": "Bea Break"},
+                    },
+                }
+            }
+            score_body = {
+                "data": {
+                    "sets": [0, 0],
+                    "games": [[0], [0]],
+                    "points": ["0", "0"],
+                    "server": 1,
+                    "is_tiebreak": False,
+                    "timestamp": "2026-08-11T16:31:00Z",
+                }
+            }
+            session = FakeSession([
+                FakeResponse(content=json.dumps(match_body).encode("utf-8")),
+                FakeResponse(content=json.dumps(score_body).encode("utf-8")),
+            ])
+            client = self.make_transport(Path(directory), session, FakeClock())
+            match = client.get_match("match-7")
+            score = client.get_score("match-7")
+            self.assertEqual(match["id"], "match-7")
+            self.assertNotIn("data", match)
+            self.assertEqual(score["server"], 1)
+            self.assertNotIn("data", score)
 
     def test_timeout_and_429_have_safe_errors_and_each_consumes_an_attempt(self) -> None:
         """Retrying failures without accounting would exceed the provider's daily free allowance."""

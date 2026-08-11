@@ -569,12 +569,32 @@ class LiveTennisTransport:
     def get_match(self, match_id: str) -> dict[str, Any]:
         """Fetch the current metadata snapshot for one provider match."""
         self._assert_creator_process()
-        return self._get_json(self._match_path(match_id), route="match")
+        return self._unwrap_resource(
+            self._get_json(self._match_path(match_id), route="match"),
+            resource="match",
+        )
 
     def get_score(self, match_id: str) -> dict[str, Any]:
         """Fetch the current score snapshot for one provider match."""
         self._assert_creator_process()
-        return self._get_json(f"{self._match_path(match_id)}/score", route="score")
+        return self._unwrap_resource(
+            self._get_json(f"{self._match_path(match_id)}/score", route="score"),
+            resource="score",
+        )
+
+    @staticmethod
+    def _unwrap_resource(payload: dict[str, Any], *, resource: str) -> dict[str, Any]:
+        """Accept either a bare resource object or a single-object ``data`` wrapper."""
+        if not isinstance(payload, dict):
+            raise LiveTennisResponseError("live_tennis_payload_invalid")
+        nested = payload.get("data")
+        if isinstance(nested, dict):
+            # List envelopes keep top-level metadata keys; single-resource
+            # envelopes only carry ``data`` (optionally with paging noise).
+            resource_keys = set(payload) - {"data", "meta", "error"}
+            if not resource_keys:
+                return nested
+        return payload
 
     @staticmethod
     def _match_path(match_id: str) -> str:
@@ -620,6 +640,9 @@ class LiveTennisTransport:
                 headers={
                     "Accept": "application/json",
                     "Authorization": f"Bearer {self._api_key}",
+                    # Some Live Tennis edge routes accept only one of these;
+                    # send both, matching the research bot's working client.
+                    "X-API-Key": self._api_key,
                     "User-Agent": "inci-shadow-lab/live-tennis",
                 },
                 timeout=REQUEST_TIMEOUT_S,
@@ -634,6 +657,8 @@ class LiveTennisTransport:
                 raise LiveTennisRateLimited("live_tennis_rate_limited")
             if type(status) is not int or 300 <= status < 400:
                 raise LiveTennisResponseError("live_tennis_redirect_refused")
+            if status in (401, 403):
+                raise LiveTennisResponseError("live_tennis_unauthorized")
             if status != 200:
                 raise LiveTennisResponseError("live_tennis_http_status_invalid")
             headers = getattr(response, "headers", None)
