@@ -355,6 +355,9 @@ def _settlement_values(market: Mapping[str, Any]) -> Decimal | None:
 
 def _settlement(market: Mapping[str, Any], lifecycle: str, captured_at: datetime) -> KalshiSettlement:
     result = market.get("result")
+    # Kalshi currently emits blank strings for unsettled open markets.
+    if result == "":
+        result = None
     value = _settlement_values(market)
     settled_at = _settled_at(market.get("settlement_ts"))
     if lifecycle != "finalized":
