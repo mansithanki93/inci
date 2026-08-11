@@ -23,6 +23,7 @@ from inci_shadow_lab.match_setup import (
     WorkspaceManifest,
     approve_proposal,
     load_approved_workspace,
+    preview_proposal_approval,
 )
 from inci_shadow_lab.adaptive import AdaptiveArtifact
 from inci_shadow_lab.prematch import (
@@ -41,6 +42,7 @@ from inci_shadow_lab.training import (
 from inci_shadow_lab.operator_io import (
     OperatorJsonError,
     load_match_proposal,
+    load_state_identity,
     load_workspace_manifest,
     write_operator_json,
 )
@@ -411,6 +413,9 @@ class ProposalApprovalTests(unittest.TestCase):
                 ("historical-ada", "historical-bea"),
             )
             self.assertEqual(approved.prematch.supported_tour_surfaces, (("ATP", "HARD"),))
+            self.assertIsNone(approved.training_result)
+            self.assertIsNone(manifest.training_result_digest)
+            self.assertIsNone(manifest.training_result_path)
             self.assertTrue((approved.state_root / "raw").is_dir())
             self.assertTrue((approved.state_root / "derived").is_dir())
 
@@ -437,9 +442,29 @@ class ProposalApprovalTests(unittest.TestCase):
             self.assertEqual(approved.prematch, prematch)
             self.assertEqual(approved.adaptive, result.artifacts.adaptive)
             self.assertEqual(approved.trade_value, result.artifacts.trade_value)
+            self.assertEqual(approved.training_result, result)
             self.assertEqual(
-                (manifest.prematch_path, manifest.adaptive_path, manifest.trade_path),
-                ("artifacts/prematch.json", "artifacts/adaptive.json", "artifacts/trade.json"),
+                (
+                    manifest.prematch_path,
+                    manifest.adaptive_path,
+                    manifest.trade_path,
+                    manifest.training_result_path,
+                ),
+                (
+                    "artifacts/prematch.json",
+                    "artifacts/adaptive.json",
+                    "artifacts/trade.json",
+                    "artifacts/training-result.json",
+                ),
+            )
+            self.assertEqual(
+                manifest.training_result_digest,
+                result.artifacts.artifact_digest,
+            )
+            identity = load_state_identity(approved.state_root / "identity.json")
+            self.assertEqual(
+                identity.training_result_digest,
+                result.artifacts.artifact_digest,
             )
             self.assertEqual(
                 (approved.prematch.training_kind, approved.adaptive.training_kind, approved.trade_value.training_kind),
@@ -458,6 +483,131 @@ class ProposalApprovalTests(unittest.TestCase):
                 for cutoff in (approved.prematch.cutoff, approved.adaptive.cutoff, approved.trade_value.cutoff)
             ))
 
+    def test_trained_workspace_rejects_deleted_or_changed_training_result_provenance(self) -> None:
+        """Removing or relabeling reviewed partitions must invalidate the approved workspace."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        result = trained_result()
+        changed = rebuilt_training_result(
+            result,
+            partitions=partitions_containing("unrelated-match", "test_match_ids"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, mutation in (
+                ("deleted", "delete"),
+                ("changed", "replace"),
+            ):
+                with self.subTest(name=name):
+                    workspace = root / name
+                    value = proposal()
+                    write_operator_json(workspace / "proposal.json", value)
+                    approve_proposal(
+                        workspace,
+                        value.proposal_digest,
+                        "reviewer-17",
+                        reviewed_at,
+                        prematch_artifact=trained_prematch(),
+                        training_result=result,
+                    )
+                    approved = load_approved_workspace(workspace)
+                    path = approved.generation_root / "artifacts" / "training-result.json"
+                    if mutation == "delete":
+                        path.unlink()
+                    else:
+                        write_operator_json(path, changed)
+                    with self.assertRaises(ValueError):
+                        load_approved_workspace(workspace)
+
+    def test_preview_matches_real_approval_conflicts_without_any_write(self) -> None:
+        """A dry-run core must predict publication and conflicts without creating a lock or file."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            before = {
+                path.relative_to(workspace.parent).as_posix(): path.stat().st_mtime_ns
+                for path in workspace.parent.rglob("*")
+            }
+
+            preview = preview_proposal_approval(
+                workspace, value.proposal_digest, "reviewer-17", reviewed_at,
+            )
+
+            after = {
+                path.relative_to(workspace.parent).as_posix(): path.stat().st_mtime_ns
+                for path in workspace.parent.rglob("*")
+            }
+            self.assertEqual(after, before)
+            self.assertFalse((workspace.parent / ".match-41.approval.lock").exists())
+            self.assertEqual(
+                approve_proposal(
+                    workspace, value.proposal_digest, "reviewer-17", reviewed_at,
+                ),
+                preview,
+            )
+            self.assertEqual(
+                preview_proposal_approval(
+                    workspace, value.proposal_digest, "reviewer-17", reviewed_at,
+                ),
+                preview,
+            )
+            with self.assertRaisesRegex(ValueError, "approved_workspace_conflict"):
+                preview_proposal_approval(
+                    workspace, value.proposal_digest, "other-reviewer", reviewed_at,
+                )
+            with self.assertRaisesRegex(ValueError, "approved_workspace_conflict"):
+                approve_proposal(
+                    workspace, value.proposal_digest, "other-reviewer", reviewed_at,
+                )
+
+    def test_preview_rejects_and_preserves_an_uncommitted_journal_tail(self) -> None:
+        """Read-only approval validation must never recover a torn journal by truncating it."""
+        reviewed_at = PREPARED + timedelta(minutes=1)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "match-41"
+            value = proposal()
+            write_operator_json(workspace / "proposal.json", value)
+            approve_proposal(
+                workspace, value.proposal_digest, "reviewer-17", reviewed_at,
+            )
+            approved = load_approved_workspace(workspace)
+            tail = b'{"uncommitted"'
+            journal = approved.state_root / "raw" / "raw_score_observations.jsonl"
+            journal.write_bytes(tail)
+
+            with self.assertRaises(ValueError):
+                preview_proposal_approval(
+                    workspace, value.proposal_digest, "reviewer-17", reviewed_at,
+                )
+
+            self.assertEqual(journal.read_bytes(), tail)
+
+    def test_preview_and_real_approval_reject_review_before_preparation(self) -> None:
+        """A review timestamp cannot claim to predate the proposal it approves."""
+        reviewed_at = PREPARED - timedelta(microseconds=1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, operation in (
+                ("preview", preview_proposal_approval),
+                ("real", approve_proposal),
+            ):
+                with self.subTest(name=name):
+                    workspace = root / name
+                    value = proposal()
+                    write_operator_json(workspace / "proposal.json", value)
+                    with self.assertRaisesRegex(ValueError, "approval_before_preparation"):
+                        operation(
+                            workspace,
+                            value.proposal_digest,
+                            "reviewer-17",
+                            reviewed_at,
+                        )
+                    self.assertEqual(
+                        {path.name for path in workspace.iterdir()},
+                        {"proposal.json"},
+                    )
+
     def test_trained_approval_rejects_unpaired_bootstrap_mixed_or_forged_objects_before_publication(self) -> None:
         """Accepting a partial or unvalidated bundle could silently combine unrelated model generations."""
         reviewed_at = PREPARED + timedelta(minutes=1)
@@ -469,6 +619,8 @@ class ProposalApprovalTests(unittest.TestCase):
         object.__setattr__(forged_bootstrap_result.artifacts, "training_kind", "bootstrap")
         forged_mixed_result = deepcopy(result)
         object.__setattr__(forged_mixed_result.artifacts.adaptive, "training_kind", "bootstrap")
+        forged_result_wrapper = deepcopy(result)
+        object.__setattr__(forged_result_wrapper, "artifacts", object())
         cases = (
             ("prematch only", {"prematch_artifact": prematch}),
             ("result only", {"training_result": result}),
@@ -482,6 +634,10 @@ class ProposalApprovalTests(unittest.TestCase):
             }),
             ("bootstrap result", {"prematch_artifact": prematch, "training_result": forged_bootstrap_result}),
             ("mixed result", {"prematch_artifact": prematch, "training_result": forged_mixed_result}),
+            ("forged result wrapper", {
+                "prematch_artifact": prematch,
+                "training_result": forged_result_wrapper,
+            }),
             ("forged prematch", {"prematch_artifact": forged_prematch, "training_result": result}),
             ("wrong prematch type", {"prematch_artifact": object(), "training_result": result}),
         )
