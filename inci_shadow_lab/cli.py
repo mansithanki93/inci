@@ -1,0 +1,559 @@
+"""Paper-only operator commands."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Sequence, TextIO
+
+from .replay import ReplayVerifier
+from .store import JsonlStore
+
+
+COMMANDS = (
+    "init-store", "validate-binding", "collect", "label-horizons",
+    "reconcile-settlement", "train-prematch", "train-adaptive",
+    "train-trade-value", "evaluate", "report", "prepare-match",
+    "approve-match", "doctor",
+)
+RUNTIME_COMMANDS = frozenset({"collect", "label-horizons", "reconcile-settlement"})
+NO_EDGE_CLAIM = "NO_EDGE_CLAIM"
+SAFETY_STATUS = f"{NO_EDGE_CLAIM}; paper-only"
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="inci-shadow-lab")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    for command in COMMANDS:
+        child = subparsers.add_parser(command)
+        if (
+            command not in {"prepare-match", "approve-match", "doctor"}
+            and command not in RUNTIME_COMMANDS
+        ):
+            child.add_argument("--store", required=True)
+        if command == "init-store":
+            child.add_argument("--bootstrap-cutoff", dest="bootstrap_cutoff")
+            child.add_argument("--artifact-dir", dest="artifact_dir")
+        if command != "init-store":
+            child.add_argument("--dry-run", action="store_true")
+        if command == "validate-binding":
+            child.add_argument("--binding")
+            child.add_argument("--binding-spec", dest="binding_spec")
+            child.add_argument("--match-json")
+        elif command == "train-prematch":
+            child.add_argument("--csv")
+            child.add_argument("--cutoff")
+            child.add_argument("--output")
+        elif command in RUNTIME_COMMANDS:
+            child.add_argument("--workspace", required=True)
+            child.add_argument("--latency-ms", dest="latency_ms", type=int, default=500)
+            child.add_argument("--max-staleness-ms", dest="max_staleness_ms", type=int, default=5_000)
+            if command == "collect":
+                child.add_argument(
+                    "--poll-count", dest="poll_count", type=int,
+                    default=None,
+                    help="score polls (default: auto from today's remaining collection quota)",
+                )
+                child.add_argument(
+                    "--post-roll-seconds", dest="post_roll_seconds", type=int,
+                    default=300,
+                )
+        elif command in {"train-adaptive", "train-trade-value"}:
+            child.add_argument("--match-store", dest="match_stores", action="append")
+            child.add_argument("--output")
+            child.add_argument("--min-train-matches", dest="min_train_matches", type=int, default=30)
+            child.add_argument("--validation-matches", dest="validation_matches", type=int, default=10)
+            child.add_argument("--test-matches", dest="test_matches", type=int, default=10)
+            child.add_argument("--iterations", type=int, default=200)
+            child.add_argument("--l2", dest="l2_candidates", action="append")
+        elif command == "evaluate":
+            child.add_argument("--enroll", action="store_true")
+            child.add_argument("--training-result", dest="training_result")
+            child.add_argument("--prematch-artifact", dest="prematch_artifact")
+            child.add_argument("--future-matches-json", dest="future_matches_json")
+            child.add_argument("--cohort-plan", dest="cohort_plan")
+            child.add_argument("--match-store", dest="match_stores", action="append")
+            child.add_argument("--output")
+            child.add_argument("--bootstrap-iterations", dest="bootstrap_iterations", type=int, default=1_000)
+        elif command == "report":
+            child.add_argument("--evaluation-report", dest="evaluation_report")
+        elif command == "prepare-match":
+            child.add_argument("--workspace", required=True)
+            child.add_argument("--match-id", dest="match_id", required=True)
+            child.add_argument("--model-player-a-id", dest="model_player_a_id", required=True)
+            child.add_argument("--model-player-b-id", dest="model_player_b_id", required=True)
+            child.add_argument("--player-a-ticker", dest="player_a_ticker", required=True)
+            child.add_argument("--player-b-ticker", dest="player_b_ticker", required=True)
+        elif command == "approve-match":
+            child.add_argument("--workspace", required=True)
+            child.add_argument("--proposal-digest", dest="proposal_digest", required=True)
+            child.add_argument("--reviewed-by", dest="reviewed_by", required=True)
+            child.add_argument("--prematch-artifact", dest="prematch_artifact")
+            child.add_argument("--training-result", dest="training_result")
+        elif command == "doctor":
+            child.add_argument("--workspace")
+    return parser
+
+
+def _required(args: argparse.Namespace, name: str) -> str:
+    value = getattr(args, name)
+    if type(value) is not str or not value:
+        _parser().error(f"{args.command} requires --{name.replace('_', '-')}")
+    return value
+
+
+def _validate_binding_command(args: argparse.Namespace, *, publish: bool = True) -> str:
+    from .live_tennis import normalize_match
+    from .operator_io import (
+        load_binding,
+        load_binding_spec,
+        load_plain_json,
+        write_operator_json,
+    )
+    from .runtime import validate_binding
+
+    binding_path = Path(_required(args, "binding"))
+    if args.binding_spec is None:
+        binding = load_binding(binding_path)
+    else:
+        if type(args.binding_spec) is not str or not args.binding_spec:
+            _parser().error("validate-binding requires a nonempty --binding-spec")
+        if publish and binding_path.exists():
+            raise ValueError("binding_output_already_exists")
+        binding = load_binding_spec(args.binding_spec)
+    match = normalize_match(load_plain_json(_required(args, "match_json")))
+    if match is None:
+        raise ValueError("match_json_not_eligible")
+    validate_binding(binding, match)
+    if args.binding_spec is not None and publish:
+        write_operator_json(binding_path, binding)
+    return f"binding_digest={binding.reviewed_digest}"
+
+
+def _train_prematch_command(args: argparse.Namespace, *, publish: bool = True) -> str:
+    from .operator_io import parse_utc, write_operator_json
+    from .prematch import parse_historical_csv, train_prematch
+
+    try:
+        raw = Path(_required(args, "csv")).read_bytes()
+    except OSError as error:
+        raise ValueError("prematch_csv_unavailable") from error
+    artifact = train_prematch(
+        parse_historical_csv(raw),
+        cutoff=parse_utc(_required(args, "cutoff"), "cutoff"),
+    )
+    output = _required(args, "output")
+    if publish:
+        write_operator_json(output, artifact)
+    return f"artifact_digest={artifact.artifact_digest}"
+
+
+def _collect_command(args: argparse.Namespace, services: object | None) -> str:
+    from .operator import OperatorServices, collect
+
+    dependencies = OperatorServices() if services is None else services
+    if args.poll_count is not None and type(args.poll_count) is not int:
+        _parser().error("collect requires --poll-count between 1 and 89")
+    observations, opportunities = collect(
+        workspace=Path(_required(args, "workspace")),
+        poll_count=args.poll_count,
+        latency_ms=args.latency_ms,
+        max_staleness_ms=args.max_staleness_ms,
+        services=dependencies,  # type: ignore[arg-type]
+        post_roll_seconds=args.post_roll_seconds,
+    )
+    return f"observations={observations}; opportunities={opportunities}"
+
+
+def _post_collection_command(args: argparse.Namespace, services: object | None) -> str:
+    from .operator import OperatorServices, label_horizons, reconcile_settlement
+
+    dependencies = OperatorServices() if services is None else services
+    inputs = {
+        "workspace": Path(_required(args, "workspace")),
+        "latency_ms": args.latency_ms,
+        "max_staleness_ms": args.max_staleness_ms,
+        "services": dependencies,
+    }
+    count = (
+        label_horizons(**inputs)  # type: ignore[arg-type]
+        if args.command == "label-horizons"
+        else reconcile_settlement(**inputs)  # type: ignore[arg-type]
+    )
+    return f"labels={count}"
+
+
+def _prepare_match_command(args: argparse.Namespace, services: object | None) -> str:
+    from .operator import OperatorServices, prepare_match
+
+    dependencies = OperatorServices() if services is None else services
+    proposal = prepare_match(
+        workspace=Path(_required(args, "workspace")),
+        match_id=_required(args, "match_id"),
+        model_player_a_id=_required(args, "model_player_a_id"),
+        model_player_b_id=_required(args, "model_player_b_id"),
+        player_a_ticker=_required(args, "player_a_ticker"),
+        player_b_ticker=_required(args, "player_b_ticker"),
+        services=dependencies,  # type: ignore[arg-type]
+    )
+    return f"proposal_digest={proposal.proposal_digest}"
+
+
+def _approve_match_command(
+    args: argparse.Namespace,
+    services: object | None,
+    *,
+    publish: bool,
+) -> str:
+    from .operator import OperatorServices, approve_match
+
+    prematch_path, training_result_path = _approval_model_paths(args)
+    dependencies = OperatorServices() if services is None else services
+    if type(dependencies) is not OperatorServices:
+        raise ValueError("operator_services_invalid")
+    manifest = approve_match(
+        workspace=Path(_required(args, "workspace")),
+        proposal_digest=_required(args, "proposal_digest"),
+        reviewed_by=_required(args, "reviewed_by"),
+        prematch_path=prematch_path,
+        training_result_path=training_result_path,
+        services=dependencies,
+        publish=publish,
+    )
+    return f"manifest_digest={manifest.manifest_digest}"
+
+
+def _approval_model_paths(
+    args: argparse.Namespace,
+) -> tuple[Path | None, Path | None]:
+    prematch = args.prematch_artifact
+    training_result = args.training_result
+    if (prematch is None) != (training_result is None):
+        raise ValueError("approval_artifact_pair_required")
+    if prematch is None:
+        return None, None
+    if type(prematch) is not str or not prematch or type(training_result) is not str or not training_result:
+        raise ValueError("approval_artifact_path_invalid")
+    return Path(prematch), Path(training_result)
+
+
+def _doctor_command(args: argparse.Namespace, services: object | None) -> str:
+    from .operator import OperatorServices, doctor_status
+
+    workspace = None if args.workspace is None else Path(args.workspace)
+    dependencies = OperatorServices() if services is None else services
+    if type(dependencies) is not OperatorServices:
+        raise ValueError("operator_services_invalid")
+    return doctor_status(workspace=workspace, services=dependencies)
+
+
+def _train_bundle_command(args: argparse.Namespace, root: Path) -> str:
+    from .operator import train_bundle
+
+    if type(args.match_stores) is not list or not args.match_stores:
+        _parser().error(f"{args.command} requires at least one --match-store")
+    candidates = ("0.01", "0.05", "0.2") if args.l2_candidates is None else tuple(args.l2_candidates)
+    result = train_bundle(
+        store_root=root,
+        match_roots=tuple(Path(value) for value in args.match_stores),
+        output_path=Path(_required(args, "output")),
+        min_train_matches=args.min_train_matches,
+        validation_matches=args.validation_matches,
+        test_matches=args.test_matches,
+        iterations=args.iterations,
+        l2_candidates=candidates,
+    )
+    return (
+        f"coherent_bundle_digest={result.artifacts.artifact_digest}; "
+        "coupled_adaptive_trade_bundle=true"
+    )
+
+
+def _evaluate_command(args: argparse.Namespace, root: Path, services: object | None) -> str:
+    from .operator import OperatorServices, enroll_evaluation, evaluate_future_once
+
+    dependencies = OperatorServices() if services is None else services
+    if args.enroll:
+        plan = enroll_evaluation(
+            training_result_path=Path(_required(args, "training_result")),
+            prematch_path=Path(_required(args, "prematch_artifact")),
+            future_matches_path=Path(_required(args, "future_matches_json")),
+            cohort_path=Path(_required(args, "cohort_plan")),
+            services=dependencies,  # type: ignore[arg-type]
+        )
+        return f"cohort_digest={plan.cohort_digest}; labels_not_read=true"
+    if type(args.match_stores) is not list or not args.match_stores:
+        _parser().error("evaluate requires at least one --match-store")
+    report = evaluate_future_once(
+        ledger_root=root,
+        training_result_path=Path(_required(args, "training_result")),
+        cohort_path=Path(_required(args, "cohort_plan")),
+        match_roots=tuple(Path(value) for value in args.match_stores),
+        output_path=Path(_required(args, "output")),
+        bootstrap_iterations=args.bootstrap_iterations,
+        services=dependencies,  # type: ignore[arg-type]
+    )
+    return f"report_digest={report.report_digest}; cohort_matches={report.cohort_match_count}"
+
+
+def _evaluation_report(path: str) -> str:
+    from .operator_io import load_evaluation_report
+
+    report = load_evaluation_report(path)
+    metrics = ",".join(f"{name}={value}" for name, value in report.metrics)
+    return (
+        f"report_digest={report.report_digest}; "
+        f"cohort_matches={report.cohort_match_count}; "
+        f"adaptive_samples={report.adaptive_sample_count}; "
+        f"adaptive_matches={report.adaptive_match_count}; "
+        f"trade_samples={report.trade_sample_count}; "
+        f"trade_matches={report.trade_match_count}; metrics={metrics}"
+    )
+
+
+def _dry_run_command(
+    args: argparse.Namespace,
+    root: Path | None,
+    services: object | None,
+) -> str:
+    """Validate every local input without opening a transport or writing state."""
+    if args.command == "prepare-match":
+        from .operator import _proposal_text
+
+        values = (
+            _proposal_text(_required(args, "match_id"), "match_id"),
+            _proposal_text(_required(args, "model_player_a_id"), "model_player_a_id"),
+            _proposal_text(_required(args, "model_player_b_id"), "model_player_b_id"),
+            _proposal_text(_required(args, "player_a_ticker"), "player_a_ticker"),
+            _proposal_text(_required(args, "player_b_ticker"), "player_b_ticker"),
+        )
+        if values[1] == values[2] or values[3] == values[4]:
+            raise ValueError("proposal_identifiers_not_distinct")
+        from .live_tennis_transport import live_tennis_api_key_from_environment
+
+        live_tennis_api_key_from_environment()
+        return "prepare identifiers and provider key valid; no network opened"
+    if args.command == "approve-match":
+        detail = _approve_match_command(
+            args,
+            services,
+            publish=False,
+        )
+        return f"proposal approval inputs valid; {detail}; no workspace write"
+    if args.command == "doctor":
+        return _doctor_command(args, services)
+    if args.command == "validate-binding":
+        return _validate_binding_command(args, publish=False)
+    if args.command == "train-prematch":
+        return _train_prematch_command(args, publish=False)
+    if args.command in RUNTIME_COMMANDS:
+        from .match_setup import load_approved_workspace
+        from .live_tennis_transport import (
+            COLLECTION_DAILY_ALLOWANCE,
+            FREE_DAILY_LIMIT,
+            inspect_live_tennis_quota,
+            live_tennis_api_key_from_environment,
+        )
+        from .operator import (
+            OperatorServices,
+            _quota_ledger_root,
+            _workspace_lock,
+        )
+
+        workspace = Path(_required(args, "workspace"))
+        with _workspace_lock(workspace):
+            approved = load_approved_workspace(workspace, read_only=True)
+            if type(args.latency_ms) is not int or args.latency_ms < 0:
+                raise ValueError("latency_ms_invalid")
+            if type(args.max_staleness_ms) is not int or args.max_staleness_ms < 1:
+                raise ValueError("max_staleness_ms_invalid")
+            if args.command == "collect":
+                if args.poll_count is not None and (
+                    type(args.poll_count) is not int
+                    or not 1 <= args.poll_count < COLLECTION_DAILY_ALLOWANCE
+                ):
+                    _parser().error("collect requires --poll-count between 1 and 89")
+                if (
+                    type(args.post_roll_seconds) is not int
+                    or args.post_roll_seconds < 0
+                    or args.post_roll_seconds % 30 != 0
+                ):
+                    _parser().error(
+                        "collect requires --post-roll-seconds as a non-negative multiple of 30",
+                    )
+            quota_detail = ""
+            if args.command in {"collect", "reconcile-settlement"}:
+                dependencies = OperatorServices() if services is None else services
+                if type(dependencies) is not OperatorServices:
+                    raise ValueError("operator_services_invalid")
+                quota_root = _quota_ledger_root(
+                    dependencies,
+                    workspace_root=approved.root,
+                )
+                live_tennis_api_key_from_environment()
+                quota = inspect_live_tennis_quota(
+                    quota_root,
+                    clock=dependencies.clock,
+                )
+                quota_detail = (
+                    f"; quota_used={quota.used}; "
+                    f"collection_remaining={quota.collection_remaining}"
+                )
+                if args.command == "collect":
+                    remaining_polls = quota.collection_remaining - 1
+                    if remaining_polls < 1 or (
+                        args.poll_count is not None
+                        and args.poll_count > remaining_polls
+                    ):
+                        raise ValueError("collect_quota_remaining_insufficient")
+                    effective = (
+                        remaining_polls
+                        if args.poll_count is None
+                        else args.poll_count
+                    )
+                    quota_detail += f"; effective_poll_count={effective}"
+                elif quota.used >= FREE_DAILY_LIMIT:
+                    raise ValueError("settlement_quota_remaining_insufficient")
+            detail = "local inputs and canonical digests valid"
+            if args.command == "collect" and args.poll_count is None:
+                detail += "; poll_count=auto"
+            return detail + quota_detail
+    if args.command in {"train-adaptive", "train-trade-value"}:
+        from decimal import Decimal
+        from .dataset_builder import build_training_dataset
+        from .training import TrainingConfig, partition_matches
+
+        if type(args.match_stores) is not list or not args.match_stores:
+            _parser().error(f"{args.command} requires at least one --match-store")
+        _required(args, "output")
+        candidates = ("0.01", "0.05", "0.2") if args.l2_candidates is None else tuple(args.l2_candidates)
+        config = TrainingConfig(
+            min_train_matches=args.min_train_matches,
+            validation_matches=args.validation_matches,
+            test_matches=args.test_matches,
+            iterations=args.iterations,
+            l2_candidates=tuple(Decimal(value) for value in candidates),
+        )
+        dataset = build_training_dataset(tuple(Path(value) for value in args.match_stores))
+        partition_matches(dataset, config)
+        return "verified dataset and coupled training configuration valid"
+    if args.command == "evaluate":
+        from .operator import _raw_evidence_digest
+        from .operator_io import (
+            load_future_test_cohort,
+            load_prematch_artifact,
+            load_training_result,
+        )
+
+        load_training_result(_required(args, "training_result"))
+        if args.enroll:
+            load_prematch_artifact(_required(args, "prematch_artifact"))
+            # Reuse the full strict schema/cohort validation without publishing.
+            from .operator import OperatorServices, enroll_evaluation
+            enroll_evaluation(
+                training_result_path=Path(args.training_result),
+                prematch_path=Path(args.prematch_artifact),
+                future_matches_path=Path(_required(args, "future_matches_json")),
+                cohort_path=Path(_required(args, "cohort_plan")),
+                services=OperatorServices(),
+                publish=False,
+            )
+        else:
+            load_future_test_cohort(_required(args, "cohort_plan"))
+            _required(args, "output")
+            if type(args.match_stores) is not list or not args.match_stores:
+                _parser().error("evaluate requires at least one --match-store")
+            _raw_evidence_digest(tuple(Path(value) for value in args.match_stores))
+            if type(args.bootstrap_iterations) is not int or args.bootstrap_iterations < 1:
+                raise ValueError("bootstrap_iterations_invalid")
+        return "prospective evaluation inputs valid; labels not read"
+    if args.command == "report":
+        if args.evaluation_report:
+            return _evaluation_report(args.evaluation_report)
+        if root is None:
+            _parser().error("report requires --store")
+        ReplayVerifier(root).verify()
+        return "replay evidence valid"
+    raise ValueError("dry_run_command_invalid")
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    stdout: TextIO | None = None,
+    services: object | None = None,
+) -> int:
+    output = sys.stdout if stdout is None else stdout
+    args = _parser().parse_args(argv)
+    if args.command == "init-store":
+        root = Path(_required(args, "store"))
+        with JsonlStore(root):
+            pass
+        detail = ""
+        if args.bootstrap_cutoff is not None or args.artifact_dir is not None:
+            if type(args.bootstrap_cutoff) is not str or type(args.artifact_dir) is not str:
+                _parser().error("init-store requires both --bootstrap-cutoff and --artifact-dir")
+            from .adaptive import bootstrap_adaptive_artifact
+            from .operator_io import parse_utc, write_operator_json
+            from .training import bootstrap_trade_value_artifact
+
+            cutoff = parse_utc(args.bootstrap_cutoff, "bootstrap_cutoff")
+            artifact_dir = Path(args.artifact_dir)
+            adaptive = bootstrap_adaptive_artifact(cutoff=cutoff)
+            trade = bootstrap_trade_value_artifact(cutoff=cutoff)
+            write_operator_json(artifact_dir / "bootstrap-adaptive.json", adaptive)
+            write_operator_json(artifact_dir / "bootstrap-trade.json", trade)
+            detail = "; bootstrap artifacts published with NO_EDGE_CLAIM"
+        print(f"initialized {root}{detail}", file=output)
+        return 0
+    if args.dry_run:
+        root = Path(args.store) if getattr(args, "store", None) is not None else None
+        detail = _dry_run_command(args, root, services)
+        print(f"{args.command}: {SAFETY_STATUS}; {detail}; dry-run uses no network or order capability", file=output)
+        return 0
+    if args.command == "prepare-match":
+        print(
+            f"prepare-match: {SAFETY_STATUS}; {_prepare_match_command(args, services)}",
+            file=output,
+        )
+        return 0
+    if args.command == "approve-match":
+        print(
+            f"approve-match: {SAFETY_STATUS}; "
+            f"{_approve_match_command(args, services, publish=True)}",
+            file=output,
+        )
+        return 0
+    if args.command == "doctor":
+        print(
+            f"doctor: {SAFETY_STATUS}; {_doctor_command(args, services)}",
+            file=output,
+        )
+        return 0
+    if args.command == "report" and args.evaluation_report:
+        print(f"report: {SAFETY_STATUS}; {_evaluation_report(args.evaluation_report)}", file=output)
+        return 0
+    if args.command == "report":
+        root = Path(_required(args, "store"))
+        summary = ReplayVerifier(root).verify()
+        print(f"report: {SAFETY_STATUS}; replay transitions={summary.transition_count}", file=output)
+        return 0
+    if args.command == "validate-binding":
+        detail = _validate_binding_command(args)
+    elif args.command == "train-prematch":
+        detail = _train_prematch_command(args)
+    elif args.command == "collect":
+        detail = _collect_command(args, services)
+    elif args.command in {"label-horizons", "reconcile-settlement"}:
+        detail = _post_collection_command(args, services)
+    elif args.command in {"train-adaptive", "train-trade-value"}:
+        root = Path(_required(args, "store"))
+        detail = _train_bundle_command(args, root)
+    elif args.command == "evaluate":
+        root = Path(_required(args, "store"))
+        detail = _evaluate_command(args, root, services)
+    else:
+        _parser().error(f"unsupported command: {args.command}")
+    print(f"{args.command}: {SAFETY_STATUS}; {detail}", file=output)
+    return 0
