@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -55,6 +56,14 @@ class LiveTennisRateLimited(LiveTennisTransportError):
 
 class LiveTennisQuotaExceeded(LiveTennisTransportError):
     """The local, durable free-tier collection cap is exhausted."""
+
+
+@dataclass(frozen=True, slots=True)
+class LiveTennisQuotaStatus:
+    ledger_root: Path
+    utc_day: str
+    used: int
+    collection_remaining: int
 
 
 class _Response(Protocol):
@@ -154,6 +163,20 @@ def _content_length(headers: Mapping[str, str]) -> int | None:
     return None
 
 
+def _contains_credential(value: object, credential: str) -> bool:
+    if type(value) is str:
+        return credential in value
+    if isinstance(value, Mapping):
+        return any(
+            _contains_credential(key, credential)
+            or _contains_credential(item, credential)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_contains_credential(item, credential) for item in value)
+    return False
+
+
 def _close_response(response: _Response) -> None:
     """Release a streamed response without letting third-party error text escape."""
     try:
@@ -197,6 +220,95 @@ def validate_live_tennis_ledger_root(root: Path | str) -> Path:
         raise ValueError("quota_root_layout_invalid") from error
     _validate_live_tennis_ledger_layout(canonical)
     return canonical
+
+
+def inspect_live_tennis_quota(
+    root: Path | str,
+    *,
+    clock: Callable[[], datetime] = _utc_now,
+) -> LiveTennisQuotaStatus:
+    """Return a non-mutating snapshot of provider-wide UTC-day usage."""
+    canonical = validate_live_tennis_ledger_root(root)
+    utc_day = _utc(clock()).date().isoformat()
+    if not canonical.exists():
+        return LiveTennisQuotaStatus(
+            canonical, utc_day, 0, COLLECTION_DAILY_ALLOWANCE,
+        )
+    root_descriptor = -1
+    ledger_descriptor = -1
+    try:
+        root_descriptor = os.open(
+            canonical,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+        opened_root = os.fstat(root_descriptor)
+
+        def current_entries() -> set[str]:
+            current_root = os.stat(canonical, follow_symlinks=False)
+            if (
+                not stat.S_ISDIR(opened_root.st_mode)
+                or not stat.S_ISDIR(current_root.st_mode)
+                or (opened_root.st_dev, opened_root.st_ino)
+                != (current_root.st_dev, current_root.st_ino)
+            ):
+                raise ValueError("quota_root_layout_invalid")
+            return set(os.listdir(root_descriptor))
+
+        entries = current_entries()
+        if not entries:
+            return LiveTennisQuotaStatus(
+                canonical, utc_day, 0, COLLECTION_DAILY_ALLOWANCE,
+            )
+        if entries != {_QUOTA_LEDGER_FILE}:
+            raise ValueError("quota_root_layout_invalid")
+        ledger_descriptor = os.open(
+            _QUOTA_LEDGER_FILE,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=root_descriptor,
+        )
+        opened_ledger = os.fstat(ledger_descriptor)
+
+        def assert_current_ledger() -> None:
+            if current_entries() != {_QUOTA_LEDGER_FILE}:
+                raise ValueError("quota_root_layout_invalid")
+            current_ledger = os.stat(
+                _QUOTA_LEDGER_FILE,
+                dir_fd=root_descriptor,
+                follow_symlinks=False,
+            )
+            if (
+                not stat.S_ISREG(opened_ledger.st_mode)
+                or not stat.S_ISREG(current_ledger.st_mode)
+                or (opened_ledger.st_dev, opened_ledger.st_ino)
+                != (current_ledger.st_dev, current_ledger.st_ino)
+            ):
+                raise ValueError("quota_root_layout_invalid")
+
+        fcntl.flock(ledger_descriptor, fcntl.LOCK_SH)
+        try:
+            assert_current_ledger()
+            records = _read_quota_records(ledger_descriptor)
+            assert_current_ledger()
+        finally:
+            fcntl.flock(ledger_descriptor, fcntl.LOCK_UN)
+        used = sum(1 for row in records if row["utc_day"] == utc_day)
+        return LiveTennisQuotaStatus(
+            canonical,
+            utc_day,
+            used,
+            max(0, COLLECTION_DAILY_ALLOWANCE - used),
+        )
+    except ValueError:
+        raise
+    except OSError as error:
+        raise ValueError("quota_root_layout_invalid") from error
+    finally:
+        if ledger_descriptor >= 0:
+            os.close(ledger_descriptor)
+        if root_descriptor >= 0:
+            os.close(root_descriptor)
 
 
 def _read_quota_records(descriptor: int) -> list[dict[str, object]]:
@@ -528,9 +640,17 @@ class LiveTennisTransport:
             if not isinstance(headers, Mapping) or _content_type(headers) != "application/json":
                 raise LiveTennisResponseError("live_tennis_content_type_invalid")
             body = _bounded_body(response)
+            if self._api_key.encode("utf-8") in body:
+                raise LiveTennisResponseError(
+                    "live_tennis_response_contains_credential",
+                )
             payload = json.loads(body.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise LiveTennisResponseError("live_tennis_payload_invalid")
+            if _contains_credential(payload, self._api_key):
+                raise LiveTennisResponseError(
+                    "live_tennis_response_contains_credential",
+                )
         except LiveTennisTransportError:
             raise
         except (UnicodeDecodeError, json.JSONDecodeError):

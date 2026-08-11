@@ -142,8 +142,13 @@ $PY -m inci_shadow_lab doctor --workspace "$WORKSPACE"
 ```
 
 Proceed only when it reports `live_tennis_api_key=configured`,
-`kalshi_public=credential-blind`, and `workspace=approved`. A useful preflight
-also validates the exact runtime inputs without spending quota or writing state:
+`kalshi_public=credential-blind`, `kalshi_key_required=false`,
+`paper_only=enabled`, `workspace=approved`, valid workspace digests/replay, and
+enough current-UTC-day `collection_remaining` at the printed canonical quota
+location. Missing and placeholder Live Tennis values are reported by status;
+the value is never printed. A useful preflight also validates the exact runtime
+inputs and prints the effective quota-aware poll count without spending quota
+or writing state:
 
 ```bash
 $PY -m inci_shadow_lab collect \
@@ -287,8 +292,8 @@ match-workspace/
 Each derived record links to immutable raw evidence. `ReplayVerifier`
 recomputes transitions, predictions, fills, fees, horizon labels, and
 settlement labels and fails closed on a mismatch. The active generation is
-selected atomically by `current-approval.json`. A non-blocking lock beside the
-workspace prevents concurrent mutating commands.
+selected atomically by `current-approval.json`. A non-blocking lock on the
+workspace directory prevents concurrent mutating or validation commands.
 
 Live Tennis quota is global across workspaces and cooperative processes. Its
 default location is:
@@ -299,12 +304,13 @@ ${INCI_SHADOW_STATE_ROOT:-~/.local/state/inci-shadow}/live-tennis-quota
 
 The FREE limit is 100 requests/day per UTC day. The collection cap is 90 requests,
 reserving calls 91–100 for terminal/recovery work. With
-`--poll-count` omitted, collection reads the shared ledger and uses the
-remaining allowance after its one metadata call: normally 88 score polls when
-same-day preparation used one call, or 89 when it did not. That upper bound is
-about 44.5 minutes. Any other same-day provider call reduces the automatic
-count. Restarting a process does not reset quota. The quota directory must
-remain outside every match workspace.
+`--poll-count` omitted, collection and its dry-run preflight read the shared
+ledger and use the remaining allowance after the collection metadata call:
+normally 88 score polls when same-day preparation used one call, or 89 when it
+did not. That upper bound is about 44.5 minutes. Any other same-day provider
+call reduces the automatic count. `doctor` and dry-run inspect this ledger under
+a shared lock and never create or repair it. Restarting a process does not reset
+quota. The quota directory must remain outside every match workspace.
 
 ## Research limitations
 

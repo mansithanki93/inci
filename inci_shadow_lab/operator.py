@@ -19,6 +19,7 @@ from .live_tennis import LiveTennisMatch, normalize_match, normalize_score
 from .live_tennis_transport import (
     COLLECTION_DAILY_ALLOWANCE,
     LiveTennisTransport,
+    inspect_live_tennis_quota,
     validate_live_tennis_ledger_root,
 )
 from .operator_io import load_prematch_artifact, load_training_result
@@ -85,37 +86,32 @@ def _runtime(
     )
 
 
-_WORKSPACE_LOCK_SUFFIX = ".operator.lock"
-
-
 @contextmanager
 def _workspace_lock(workspace: Path | str, *, create_parent: bool = False):
     root = Path(os.path.abspath(Path(workspace)))
     if not root.name:
         raise ValueError("workspace_lock_invalid")
-    lock_path = root.parent / f".{root.name}{_WORKSPACE_LOCK_SUFFIX}"
     if create_parent:
         try:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            root.parent.mkdir(parents=True, exist_ok=True)
+            root.mkdir(exist_ok=True)
         except OSError as error:
             raise ValueError("workspace_lock_invalid") from error
     try:
-        if lock_path.exists() and (
-            lock_path.is_symlink() or not stat.S_ISREG(lock_path.stat().st_mode)
-        ):
-            raise ValueError("workspace_lock_invalid")
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(lock_path, flags, 0o600)
-    except ValueError:
-        raise
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        descriptor = os.open(root, flags)
     except OSError as error:
         raise ValueError("workspace_lock_invalid") from error
     try:
-        regular_lock = stat.S_ISREG(os.fstat(descriptor).st_mode)
+        opened_root = os.fstat(descriptor)
     except OSError as error:
         os.close(descriptor)
         raise ValueError("workspace_lock_invalid") from error
-    if not regular_lock:
+    if not stat.S_ISDIR(opened_root.st_mode):
         os.close(descriptor)
         raise ValueError("workspace_lock_invalid")
     try:
@@ -123,6 +119,16 @@ def _workspace_lock(workspace: Path | str, *, create_parent: bool = False):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("workspace_busy") from None
+        try:
+            current_root = os.stat(root, follow_symlinks=False)
+        except OSError as error:
+            raise ValueError("workspace_lock_invalid") from error
+        if (
+            not stat.S_ISDIR(current_root.st_mode)
+            or (opened_root.st_dev, opened_root.st_ino)
+            != (current_root.st_dev, current_root.st_ino)
+        ):
+            raise ValueError("workspace_lock_replaced")
         yield
     finally:
         try:
@@ -143,6 +149,22 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return left == right or left in right.parents or right in left.parents
 
 
+def _configured_quota_paths(
+    services: OperatorServices,
+) -> tuple[Path | None, Path]:
+    if type(services) is not OperatorServices:
+        raise ValueError("quota_root_invalid")
+    if services.quota_root is not None:
+        return None, services.quota_root
+    configured_root = os.environ.get("INCI_SHADOW_STATE_ROOT")
+    provider_state_root = (
+        Path(configured_root).expanduser()
+        if configured_root
+        else Path.home() / ".local" / "state" / "inci-shadow"
+    )
+    return provider_state_root, provider_state_root / "live-tennis-quota"
+
+
 def _quota_ledger_root(
     services: OperatorServices,
     *,
@@ -152,18 +174,7 @@ def _quota_ledger_root(
     if type(services) is not OperatorServices or not isinstance(workspace_root, Path):
         raise ValueError("quota_root_invalid")
     workspace_forms = _path_forms(workspace_root)
-    provider_state_root: Path | None
-    if services.quota_root is not None:
-        provider_state_root = None
-        quota_root = services.quota_root
-    else:
-        configured_root = os.environ.get("INCI_SHADOW_STATE_ROOT")
-        provider_state_root = (
-            Path(configured_root).expanduser()
-            if configured_root
-            else Path.home() / ".local" / "state" / "inci-shadow"
-        )
-        quota_root = provider_state_root / "live-tennis-quota"
+    provider_state_root, quota_root = _configured_quota_paths(services)
     checked_paths = (
         (provider_state_root, False), (quota_root, True),
     ) if provider_state_root is not None else ((quota_root, True),)
@@ -384,17 +395,29 @@ def approve_match(
         )
 
 
-def doctor_status(*, workspace: Path | str | None) -> str:
+def doctor_status(
+    *,
+    workspace: Path | str | None,
+    services: OperatorServices | None = None,
+) -> str:
     """Report only local readiness states; never print a credential or call a provider."""
     from .live_tennis_transport import live_tennis_api_key_from_environment
 
+    dependencies = OperatorServices() if services is None else services
+    if type(dependencies) is not OperatorServices:
+        raise ValueError("operator_services_invalid")
     try:
         live_tennis_api_key_from_environment()
         key_status = "configured"
     except ValueError as error:
-        key_status = "missing" if str(error) == "live_tennis_api_key_missing" else "invalid"
+        key_status = {
+            "live_tennis_api_key_missing": "missing",
+            "live_tennis_api_key_placeholder": "placeholder",
+        }.get(str(error), "invalid")
     if workspace is None:
         workspace_status = "not-requested"
+        digest_status = "not-requested"
+        replay_status = "not-requested"
     else:
         from .match_setup import (
             _workspace_entries,
@@ -404,19 +427,54 @@ def doctor_status(*, workspace: Path | str | None) -> str:
         from .operator_io import load_match_proposal
 
         try:
-            root = _workspace_root(workspace)
-            if (root / "current-approval.json").exists():
-                load_approved_workspace(root)
-                workspace_status = "approved"
-            else:
-                _workspace_entries(root, approved=False)
-                load_match_proposal(root / "proposal.json")
-                workspace_status = "prepared"
+            with _workspace_lock(workspace):
+                root = _workspace_root(workspace)
+                if (root / "current-approval.json").exists():
+                    load_approved_workspace(root, read_only=True)
+                    workspace_status = "approved"
+                    digest_status = "valid"
+                    replay_status = "valid"
+                else:
+                    _workspace_entries(root, approved=False)
+                    load_match_proposal(root / "proposal.json")
+                    workspace_status = "prepared"
+                    digest_status = "not-approved"
+                    replay_status = "not-applicable"
         except ValueError:
             workspace_status = "invalid"
+            digest_status = "invalid"
+            replay_status = "invalid"
+    provider_state_root, configured_quota_root = _configured_quota_paths(
+        dependencies,
+    )
+    del provider_state_root
+    quota_display = Path(os.path.abspath(configured_quota_root))
+    try:
+        quota_root = (
+            validate_live_tennis_ledger_root(quota_display)
+            if workspace is None
+            else _quota_ledger_root(
+                dependencies,
+                workspace_root=Path(os.path.abspath(Path(workspace))),
+            )
+        )
+        quota = inspect_live_tennis_quota(quota_root, clock=dependencies.clock)
+        quota_detail = (
+            f"quota_status=valid; quota_root={quota.ledger_root}; "
+            f"quota_utc_day={quota.utc_day}; quota_used={quota.used}; "
+            f"collection_remaining={quota.collection_remaining}"
+        )
+    except ValueError:
+        quota_detail = (
+            f"quota_status=invalid; quota_root={quota_display}; "
+            "quota_utc_day=unknown; quota_used=unknown; "
+            "collection_remaining=unknown"
+        )
     return (
         f"live_tennis_api_key={key_status}; kalshi_public=credential-blind; "
-        f"workspace={workspace_status}"
+        "kalshi_key_required=false; paper_only=enabled; "
+        f"workspace={workspace_status}; workspace_digests={digest_status}; "
+        f"workspace_replay={replay_status}; {quota_detail}"
     )
 
 

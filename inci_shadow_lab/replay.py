@@ -51,12 +51,15 @@ class ReplaySummary:
 class ReplayVerifier:
     """Reopens the store (recomputing stream digests) then checks references."""
 
-    def __init__(self, root: Path | str) -> None:
+    def __init__(self, root: Path | str, *, read_only: bool = False) -> None:
+        if type(read_only) is not bool:
+            raise ReplayError("replay_read_only_invalid")
         self._root = Path(root)
+        self._read_only = read_only
 
     def verify(self) -> ReplaySummary:
         # JsonlStore verifies each canonical row's stream-domain digest on open.
-        with JsonlStore(self._root) as store:
+        with JsonlStore(self._root, read_only=self._read_only) as store:
             raw = tuple(store.records("raw_score_observations"))
             score_gaps = tuple(store.records("raw_score_gaps"))
             transitions = tuple(store.records("derived_transitions"))

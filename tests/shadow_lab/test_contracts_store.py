@@ -23,8 +23,11 @@ from inci_shadow_lab.contracts import (
 from inci_shadow_lab.store import (
     ConflictingRecordError,
     JsonlStore,
+    StoreError,
     StorePoisonedError,
+    StreamCorruptionError,
 )
+from inci_shadow_lab.replay import ReplayVerifier
 
 
 UTC = timezone.utc
@@ -206,6 +209,85 @@ class _ShortFileWriter:
 
 
 class StoreTests(unittest.TestCase):
+    def test_read_only_replay_preserves_and_rejects_a_torn_journal(self) -> None:
+        """Forgetting to pass read-only through replay would recover evidence in place."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "state"
+            with JsonlStore(root):
+                pass
+            path = root / "raw" / "raw_score_observations.jsonl"
+            torn = b'{"record_id":"torn"'
+            path.write_bytes(torn)
+
+            with self.assertRaisesRegex(
+                StreamCorruptionError,
+                "^uncommitted_tail_present$",
+            ):
+                ReplayVerifier(root, read_only=True).verify()
+
+            self.assertEqual(path.read_bytes(), torn)
+
+    def test_read_only_open_never_creates_a_missing_store(self) -> None:
+        """Dropping read-only creation checks would let diagnostics write state."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "missing"
+
+            with self.assertRaisesRegex(StoreError, "^store_root_missing$"):
+                JsonlStore(root, read_only=True)
+
+            self.assertFalse(root.exists())
+
+    def test_read_only_open_never_fsyncs_existing_state(self) -> None:
+        """Calling directory fsync from a diagnostic path would violate read-only operation."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "state"
+            with JsonlStore(root) as store:
+                store.append("raw_scores", observation())
+
+            def forbidden_fsync(_path: Path) -> None:
+                raise AssertionError("read-only open attempted fsync")
+
+            with JsonlStore(
+                root,
+                read_only=True,
+                fsync_directory=forbidden_fsync,
+            ) as store:
+                self.assertEqual(
+                    [item["record_id"] for item in store.records("raw_scores")],
+                    ["obs-1"],
+                )
+
+    def test_read_only_open_rejects_and_preserves_a_torn_tail(self) -> None:
+        """Recovering a torn tail from doctor or dry-run would silently mutate evidence."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "state"
+            with JsonlStore(root) as store:
+                store.append("raw_scores", observation())
+            path = root / "raw" / "raw_scores.jsonl"
+            torn = path.read_bytes() + b'{"record_id":"torn"'
+            path.write_bytes(torn)
+
+            with self.assertRaisesRegex(
+                StreamCorruptionError,
+                "^uncommitted_tail_present$",
+            ):
+                JsonlStore(root, read_only=True)
+
+            self.assertEqual(path.read_bytes(), torn)
+
+    def test_read_only_store_rejects_append_without_creating_a_stream(self) -> None:
+        """Allowing append would turn a read-only verification handle into a writer."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "state"
+            with JsonlStore(root):
+                pass
+
+            with JsonlStore(root, read_only=True) as store:
+                with self.assertRaisesRegex(StoreError, "^store_read_only$"):
+                    store.append("raw_scores", observation())
+
+            self.assertFalse((root / "raw" / "raw_scores.jsonl").exists())
+
     def test_duplicate_id_is_idempotent_but_conflicts_are_rejected(self) -> None:
         """An ID-only duplicate check could silently replace replay evidence."""
         with tempfile.TemporaryDirectory() as directory:

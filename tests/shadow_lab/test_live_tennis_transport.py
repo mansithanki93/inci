@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import fcntl
+import json
 import os
 from pathlib import Path
 import stat
@@ -23,6 +24,7 @@ from inci_shadow_lab.live_tennis_transport import (
     LiveTennisResponseError,
     LiveTennisTransport,
     LiveTennisTransportError,
+    inspect_live_tennis_quota,
 )
 
 
@@ -96,6 +98,72 @@ class FakeSession:
 class LiveTennisTransportTests(unittest.TestCase):
     QUOTA_FILE = "live_tennis_quota_attempts.jsonl"
 
+    def test_read_only_quota_inspector_reports_zero_without_creating_state(self) -> None:
+        """Creating the ledger from doctor would make a readiness check mutate provider state."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "missing-quota"
+
+            status = inspect_live_tennis_quota(root, clock=FakeClock())
+
+            self.assertEqual(status.ledger_root, root)
+            self.assertEqual(status.utc_day, "2026-08-07")
+            self.assertEqual(status.used, 0)
+            self.assertEqual(status.collection_remaining, 90)
+            self.assertFalse(root.exists())
+
+    def test_read_only_quota_inspector_reports_existing_shared_usage(self) -> None:
+        """Reading a stale default would make doctor overstate collection capacity."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "quota"
+            client = LiveTennisTransport(
+                session=FakeSession([FakeResponse(), FakeResponse()]),
+                ledger_root=root,
+                clock=FakeClock(),
+                api_key=KEY,
+            )
+            self.addCleanup(client.close)
+            client.get_match("match-7")
+            client.get_score("match-7")
+            ledger = root / self.QUOTA_FILE
+            before = ledger.read_bytes()
+
+            status = inspect_live_tennis_quota(root, clock=FakeClock())
+
+            self.assertEqual(status.used, 2)
+            self.assertEqual(status.collection_remaining, 88)
+            self.assertEqual(ledger.read_bytes(), before)
+
+    def test_read_only_quota_inspector_rejects_ledger_replacement_at_lock(self) -> None:
+        """A path swap during inspection must not report usage from a detached inode."""
+        from inci_shadow_lab import live_tennis_transport as module
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "quota"
+            client = LiveTennisTransport(
+                session=FakeSession([FakeResponse()]),
+                ledger_root=root,
+                clock=FakeClock(),
+                api_key=KEY,
+            )
+            self.addCleanup(client.close)
+            client.get_match("match-7")
+            ledger = root / self.QUOTA_FILE
+            detached = root / "detached-ledger"
+            real_flock = module.fcntl.flock
+            replaced = False
+
+            def replace_then_lock(descriptor: int, operation: int) -> None:
+                nonlocal replaced
+                if operation & fcntl.LOCK_SH and not replaced:
+                    replaced = True
+                    ledger.rename(detached)
+                    ledger.write_bytes(detached.read_bytes())
+                real_flock(descriptor, operation)
+
+            with patch.object(module.fcntl, "flock", side_effect=replace_then_lock):
+                with self.assertRaisesRegex(ValueError, "^quota_root_layout_invalid$"):
+                    inspect_live_tennis_quota(root, clock=FakeClock())
+
     def make_transport(
         self,
         root: Path,
@@ -114,6 +182,40 @@ class LiveTennisTransportTests(unittest.TestCase):
         )
         self.addCleanup(client.close)
         return client
+
+    def test_success_response_rejects_reflected_api_key_without_leaking_it(self) -> None:
+        """Removing response credential scanning would persist a reflected bearer secret."""
+        for name, key, payload in (
+            (
+                "raw body",
+                "reflected-provider-key",
+                {"id": "match-7", "debug": "reflected-provider-key"},
+            ),
+            (
+                "decoded string",
+                'reflected-"quoted-key',
+                {"id": "match-7", "debug": 'reflected-"quoted-key'},
+            ),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                response = FakeResponse(content=json.dumps(payload).encode("utf-8"))
+                client = LiveTennisTransport(
+                    session=FakeSession([response]),
+                    ledger_root=Path(directory).resolve(),
+                    clock=FakeClock(),
+                    api_key=key,
+                )
+                self.addCleanup(client.close)
+
+                with self.assertRaisesRegex(
+                    LiveTennisResponseError,
+                    "^live_tennis_response_contains_credential$",
+                ) as caught:
+                    client.get_match("match-7")
+
+                self.assertNotIn(key, str(caught.exception))
+                self.assertEqual(response.close_calls, 1)
+                self.assertEqual(client.quota_used(), 1)
 
     def test_allowlisted_get_routes_send_bearer_header_without_a_public_request_escape_hatch(self) -> None:
         """A route/method expansion could turn the score credential into a general HTTP capability."""

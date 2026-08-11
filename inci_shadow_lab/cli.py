@@ -231,11 +231,14 @@ def _approval_model_paths(
     return Path(prematch), Path(training_result)
 
 
-def _doctor_command(args: argparse.Namespace) -> str:
-    from .operator import doctor_status
+def _doctor_command(args: argparse.Namespace, services: object | None) -> str:
+    from .operator import OperatorServices, doctor_status
 
     workspace = None if args.workspace is None else Path(args.workspace)
-    return doctor_status(workspace=workspace)
+    dependencies = OperatorServices() if services is None else services
+    if type(dependencies) is not OperatorServices:
+        raise ValueError("operator_services_invalid")
+    return doctor_status(workspace=workspace, services=dependencies)
 
 
 def _train_bundle_command(args: argparse.Namespace, root: Path) -> str:
@@ -356,7 +359,7 @@ def _dry_run_command(
             return "proposal and neutral approval inputs valid; no workspace write"
         return "proposal approval inputs and trained artifacts valid; no workspace write"
     if args.command == "doctor":
-        return _doctor_command(args)
+        return _doctor_command(args, services)
     if args.command == "validate-binding":
         return _validate_binding_command(args, publish=False)
     if args.command == "train-prematch":
@@ -365,45 +368,74 @@ def _dry_run_command(
         from .match_setup import load_approved_workspace
         from .live_tennis_transport import (
             COLLECTION_DAILY_ALLOWANCE,
+            FREE_DAILY_LIMIT,
+            inspect_live_tennis_quota,
             live_tennis_api_key_from_environment,
         )
         from .operator import (
             OperatorServices,
             _quota_ledger_root,
+            _workspace_lock,
         )
 
-        approved = load_approved_workspace(Path(_required(args, "workspace")))
-        if type(args.latency_ms) is not int or args.latency_ms < 0:
-            raise ValueError("latency_ms_invalid")
-        if type(args.max_staleness_ms) is not int or args.max_staleness_ms < 1:
-            raise ValueError("max_staleness_ms_invalid")
-        if args.command == "collect":
-            if args.poll_count is not None and (
-                type(args.poll_count) is not int
-                or not 1 <= args.poll_count < COLLECTION_DAILY_ALLOWANCE
-            ):
-                _parser().error("collect requires --poll-count between 1 and 89")
-            if (
-                type(args.post_roll_seconds) is not int
-                or args.post_roll_seconds < 0
-                or args.post_roll_seconds % 30 != 0
-            ):
-                _parser().error(
-                    "collect requires --post-roll-seconds as a non-negative multiple of 30",
+        workspace = Path(_required(args, "workspace"))
+        with _workspace_lock(workspace):
+            approved = load_approved_workspace(workspace, read_only=True)
+            if type(args.latency_ms) is not int or args.latency_ms < 0:
+                raise ValueError("latency_ms_invalid")
+            if type(args.max_staleness_ms) is not int or args.max_staleness_ms < 1:
+                raise ValueError("max_staleness_ms_invalid")
+            if args.command == "collect":
+                if args.poll_count is not None and (
+                    type(args.poll_count) is not int
+                    or not 1 <= args.poll_count < COLLECTION_DAILY_ALLOWANCE
+                ):
+                    _parser().error("collect requires --poll-count between 1 and 89")
+                if (
+                    type(args.post_roll_seconds) is not int
+                    or args.post_roll_seconds < 0
+                    or args.post_roll_seconds % 30 != 0
+                ):
+                    _parser().error(
+                        "collect requires --post-roll-seconds as a non-negative multiple of 30",
+                    )
+            quota_detail = ""
+            if args.command in {"collect", "reconcile-settlement"}:
+                dependencies = OperatorServices() if services is None else services
+                if type(dependencies) is not OperatorServices:
+                    raise ValueError("operator_services_invalid")
+                quota_root = _quota_ledger_root(
+                    dependencies,
+                    workspace_root=approved.root,
                 )
-        if args.command in {"collect", "reconcile-settlement"}:
-            dependencies = OperatorServices() if services is None else services
-            if type(dependencies) is not OperatorServices:
-                raise ValueError("operator_services_invalid")
-            _quota_ledger_root(
-                dependencies,
-                workspace_root=approved.root,
-            )
-            live_tennis_api_key_from_environment()
-        detail = "local inputs and canonical digests valid"
-        if args.command == "collect" and args.poll_count is None:
-            detail += "; poll_count=auto"
-        return detail
+                live_tennis_api_key_from_environment()
+                quota = inspect_live_tennis_quota(
+                    quota_root,
+                    clock=dependencies.clock,
+                )
+                quota_detail = (
+                    f"; quota_used={quota.used}; "
+                    f"collection_remaining={quota.collection_remaining}"
+                )
+                if args.command == "collect":
+                    remaining_polls = quota.collection_remaining - 1
+                    if remaining_polls < 1 or (
+                        args.poll_count is not None
+                        and args.poll_count > remaining_polls
+                    ):
+                        raise ValueError("collect_quota_remaining_insufficient")
+                    effective = (
+                        remaining_polls
+                        if args.poll_count is None
+                        else args.poll_count
+                    )
+                    quota_detail += f"; effective_poll_count={effective}"
+                elif quota.used >= FREE_DAILY_LIMIT:
+                    raise ValueError("settlement_quota_remaining_insufficient")
+            detail = "local inputs and canonical digests valid"
+            if args.command == "collect" and args.poll_count is None:
+                detail += "; poll_count=auto"
+            return detail + quota_detail
     if args.command in {"train-adaptive", "train-trade-value"}:
         from decimal import Decimal
         from .dataset_builder import build_training_dataset
@@ -510,7 +542,10 @@ def main(
         )
         return 0
     if args.command == "doctor":
-        print(f"doctor: {SAFETY_STATUS}; {_doctor_command(args)}", file=output)
+        print(
+            f"doctor: {SAFETY_STATUS}; {_doctor_command(args, services)}",
+            file=output,
+        )
         return 0
     if args.command == "report" and args.evaluation_report:
         print(f"report: {SAFETY_STATUS}; {_evaluation_report(args.evaluation_report)}", file=output)

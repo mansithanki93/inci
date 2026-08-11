@@ -199,7 +199,7 @@ def _approved_workspace(root: Path) -> object:
         "approve-match", "--workspace", str(root),
         "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
         "--reviewed-by", "operator",
-        "--reviewed-at", "2026-08-06T12:00:00Z",
+        "--reviewed-at", "2026-08-06T12:01:00Z",
     ], stdout=StringIO())
     if code != 0:
         raise AssertionError("approve-match failed")
@@ -566,7 +566,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                 "approve-match", "--workspace", str(workspace),
                 "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
                 "--reviewed-by", "operator",
-                "--reviewed-at", "2026-08-06T12:00:00Z",
+                "--reviewed-at", "2026-08-06T12:01:00Z",
             ], stdout=output)
             self.assertEqual(code, 0)
             approved = load_approved_workspace(workspace)
@@ -591,7 +591,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                 "approve-match", "--workspace", str(workspace),
                 "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
                 "--reviewed-by", "operator",
-                "--reviewed-at", "2026-08-06T12:00:00Z",
+                "--reviewed-at", "2026-08-06T12:01:00Z",
                 "--prematch-artifact", str(prematch_path),
                 "--training-result", str(result_path),
             ], stdout=StringIO()), 0)
@@ -627,7 +627,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                 "approve-match", "--workspace", str(workspace),
                 "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
                 "--reviewed-by", "operator",
-                "--reviewed-at", "2026-08-06T12:00:00Z",
+                "--reviewed-at", "2026-08-06T12:01:00Z",
             ]
             proposal_bytes = (workspace / "proposal.json").read_bytes()
 
@@ -683,8 +683,10 @@ class RealOperatorCommandTests(unittest.TestCase):
                 ], stdout=StringIO())
             self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
 
-            lock_path = workspace.parent / f".{workspace.name}.operator.lock"
-            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            descriptor = os.open(
+                workspace,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with self.assertRaisesRegex(RuntimeError, "workspace_busy"):
@@ -721,6 +723,135 @@ class RealOperatorCommandTests(unittest.TestCase):
             self.assertEqual(after, before)
             self.assertIn("configured", output.getvalue())
             self.assertNotIn("doctor-secret-value", output.getvalue())
+
+    def test_doctor_reports_complete_local_workspace_and_quota_readiness(self) -> None:
+        """Omitting shared quota facts would call an exhausted workspace ready."""
+        from inci_shadow_lab.live_tennis_transport import LiveTennisTransport
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / "workspace"
+            _approved_workspace(workspace)
+            quota_root = root / "doctor-quota"
+            timer = _Time()
+            with LiveTennisTransport(
+                session=_RouteSession([{}, {}, {}]),
+                ledger_root=quota_root,
+                api_key="quota-probe-key",
+                clock=timer.clock,
+            ) as client:
+                for index in range(3):
+                    client.get_match(f"quota-probe-{index}")
+            quota_before = (quota_root / "live_tennis_quota_attempts.jsonl").read_bytes()
+            output = StringIO()
+
+            with patch.dict(
+                "os.environ",
+                {"LIVETENNISAPI_KEY": "doctor-secret-value"},
+                clear=True,
+            ):
+                self.assertEqual(
+                    main(
+                        ["doctor", "--workspace", str(workspace)],
+                        stdout=output,
+                        services=OperatorServices(
+                            clock=timer.clock,
+                            quota_root=quota_root,
+                        ),
+                    ),
+                    0,
+                )
+
+            rendered = output.getvalue()
+            for fact in (
+                "live_tennis_api_key=configured",
+                "kalshi_public=credential-blind",
+                "kalshi_key_required=false",
+                "paper_only=enabled",
+                "workspace=approved",
+                "workspace_digests=valid",
+                "workspace_replay=valid",
+                f"quota_root={quota_root}",
+                "quota_utc_day=2026-08-07",
+                "quota_used=3",
+                "collection_remaining=87",
+            ):
+                self.assertIn(fact, rendered)
+            self.assertNotIn("doctor-secret-value", rendered)
+            self.assertEqual(
+                (quota_root / "live_tennis_quota_attempts.jsonl").read_bytes(),
+                quota_before,
+            )
+
+    def test_doctor_distinguishes_missing_and_placeholder_keys_without_writes(self) -> None:
+        """A placeholder must not be reported as either configured or merely absent."""
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            quota_root = Path(directory) / "missing-quota"
+            services = OperatorServices(quota_root=quota_root)
+            cases = (
+                ({}, "live_tennis_api_key=missing"),
+                ({"LIVETENNISAPI_KEY": "<replace-me>"}, "live_tennis_api_key=placeholder"),
+            )
+            for environment, expected in cases:
+                with self.subTest(expected=expected):
+                    output = StringIO()
+                    with patch.dict("os.environ", environment, clear=True):
+                        self.assertEqual(
+                            main(["doctor"], stdout=output, services=services),
+                            0,
+                        )
+                    self.assertIn(expected, output.getvalue())
+                    self.assertFalse(quota_root.exists())
+
+    def test_doctor_and_runtime_dry_run_lock_and_preserve_a_torn_journal(self) -> None:
+        """A diagnostic must report/reject a crash tail without recovering it in place."""
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / "workspace"
+            approved = _approved_workspace(workspace)
+            torn_path = approved.state_root / "raw" / "raw_score_observations.jsonl"  # type: ignore[attr-defined]
+            torn = b'{"record_id":"torn"'
+            torn_path.write_bytes(torn)
+            quota_root = root / "missing-quota"
+            services = OperatorServices(
+                live_session=_RouteSession([]),
+                kalshi_session=_RouteSession([]),
+                quota_root=quota_root,
+            )
+
+            with patch.dict(
+                "os.environ",
+                {"LIVETENNISAPI_KEY": "dry-run-provider-key"},
+                clear=True,
+            ):
+                output = StringIO()
+                self.assertEqual(
+                    main(
+                        ["doctor", "--workspace", str(workspace)],
+                        stdout=output,
+                        services=services,
+                    ),
+                    0,
+                )
+                self.assertIn("workspace=invalid", output.getvalue())
+                with self.assertRaisesRegex(ValueError, "^uncommitted_tail_present$"):
+                    main(
+                        ["collect", "--workspace", str(workspace), "--dry-run"],
+                        stdout=StringIO(),
+                        services=services,
+                    )
+
+            self.assertEqual(torn_path.read_bytes(), torn)
+            self.assertFalse(quota_root.exists())
+            self.assertEqual(
+                (services.live_session.urls, services.kalshi_session.urls),  # type: ignore[union-attr]
+                ([], []),
+            )
 
     def test_doctor_marks_a_noncanonical_proposal_workspace_invalid_without_opening_a_transport(self) -> None:
         """Doctor must not call a workspace ready when approval would reject its extra file."""
@@ -810,8 +941,10 @@ class RealOperatorCommandTests(unittest.TestCase):
             workspace = Path(directory) / "workspace"
             _approved_workspace(workspace)
             live, kalshi = _RouteSession([]), _RouteSession([])
-            lock_path = workspace.parent / f".{workspace.name}.operator.lock"
-            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            descriptor = os.open(
+                workspace,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with self.assertRaisesRegex(RuntimeError, "workspace_busy"):
@@ -831,6 +964,91 @@ class RealOperatorCommandTests(unittest.TestCase):
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
                 os.close(descriptor)
             self.assertEqual((live.urls, kalshi.urls), ([], []))
+
+    def test_doctor_and_runtime_dry_runs_honor_the_workspace_lock(self) -> None:
+        """Read-only validation still needs one coherent workspace generation."""
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / "workspace"
+            _approved_workspace(workspace)
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            services = OperatorServices(
+                live_session=live,
+                kalshi_session=kalshi,
+                quota_root=root / "quota",
+            )
+            descriptor = os.open(
+                workspace,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
+            commands = (
+                ["doctor", "--workspace", str(workspace)],
+                ["collect", "--workspace", str(workspace), "--dry-run"],
+                ["label-horizons", "--workspace", str(workspace), "--dry-run"],
+                ["reconcile-settlement", "--workspace", str(workspace), "--dry-run"],
+            )
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.dict(
+                    "os.environ",
+                    {"LIVETENNISAPI_KEY": "dry-run-provider-key"},
+                    clear=True,
+                ):
+                    for argv in commands:
+                        with self.subTest(command=argv[0]):
+                            with self.assertRaisesRegex(RuntimeError, "^workspace_busy$"):
+                                main(argv, stdout=StringIO(), services=services)
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                os.close(descriptor)
+
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+            self.assertFalse((root / "quota").exists())
+
+    def test_workspace_lock_ignores_replaced_legacy_lock_file(self) -> None:
+        """Anchoring exclusion to a replaceable sibling file permits concurrent writers."""
+        from inci_shadow_lab.operator import _workspace_lock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            legacy = root / ".workspace.operator.lock"
+            legacy.touch()
+
+            with _workspace_lock(workspace):
+                legacy.rename(root / "detached-operator.lock")
+                legacy.touch()
+                with self.assertRaisesRegex(RuntimeError, "^workspace_busy$"):
+                    with _workspace_lock(workspace):
+                        self.fail("replacement lock admitted a second owner")
+
+    def test_workspace_lock_rejects_root_replacement_during_acquisition(self) -> None:
+        """The locked descriptor must still name the canonical workspace before use."""
+        from inci_shadow_lab import operator as module
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            detached = root / "detached-workspace"
+            real_flock = module.fcntl.flock
+            replaced = False
+
+            def replace_then_lock(descriptor: int, operation: int) -> None:
+                nonlocal replaced
+                if operation & fcntl.LOCK_EX and not replaced:
+                    replaced = True
+                    workspace.rename(detached)
+                    workspace.mkdir()
+                real_flock(descriptor, operation)
+
+            with patch.object(module.fcntl, "flock", side_effect=replace_then_lock):
+                with self.assertRaisesRegex(ValueError, "^workspace_lock_replaced$"):
+                    with module._workspace_lock(workspace):
+                        self.fail("a replaced workspace reached the protected section")
 
     def test_two_approved_workspaces_share_one_safe_provider_quota_root(self) -> None:
         """Provider budget state is global and cannot be inferred from either match workspace."""
@@ -1439,6 +1657,69 @@ class RealOperatorCommandTests(unittest.TestCase):
             with patch.dict("os.environ", {"LIVETENNISAPI_KEY": "test-provider-key"}, clear=False):
                 with self.assertRaisesRegex(ValueError, "operator_json_digest_invalid"):
                     main(argv, stdout=StringIO(), services=services)
+
+    def test_collect_dry_run_reports_shared_remaining_and_auto_poll_count(self) -> None:
+        """Ignoring the shared ledger would overstate the score polls an automatic run can make."""
+        from inci_shadow_lab.live_tennis_transport import LiveTennisTransport
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / "workspace"
+            _approved_workspace(workspace)
+            quota_root = root / "dry-run-quota"
+            timer = _Time()
+            with LiveTennisTransport(
+                session=_RouteSession([{}, {}, {}, {}]),
+                ledger_root=quota_root,
+                api_key="quota-probe-key",
+                clock=timer.clock,
+            ) as client:
+                for index in range(4):
+                    client.get_match(f"quota-probe-{index}")
+            ledger = quota_root / "live_tennis_quota_attempts.jsonl"
+            quota_before = ledger.read_bytes()
+            workspace_before = {
+                path.relative_to(workspace): path.read_bytes()
+                for path in workspace.rglob("*")
+                if path.is_file()
+            }
+            live, kalshi = _RouteSession([]), _RouteSession([])
+            output = StringIO()
+
+            with patch.dict(
+                "os.environ",
+                {"LIVETENNISAPI_KEY": "dry-run-provider-key"},
+                clear=True,
+            ):
+                self.assertEqual(
+                    main(
+                        ["collect", "--workspace", str(workspace), "--dry-run"],
+                        stdout=output,
+                        services=OperatorServices(
+                            live_session=live,
+                            kalshi_session=kalshi,
+                            clock=timer.clock,
+                            quota_root=quota_root,
+                        ),
+                    ),
+                    0,
+                )
+
+            rendered = output.getvalue()
+            self.assertIn("quota_used=4", rendered)
+            self.assertIn("collection_remaining=86", rendered)
+            self.assertIn("effective_poll_count=85", rendered)
+            self.assertEqual((live.urls, kalshi.urls), ([], []))
+            self.assertEqual(ledger.read_bytes(), quota_before)
+            self.assertEqual(
+                {
+                    path.relative_to(workspace): path.read_bytes()
+                    for path in workspace.rglob("*")
+                    if path.is_file()
+                },
+                workspace_before,
+            )
 
     def test_default_post_roll_captures_exact_public_evidence_without_new_decisions(self) -> None:
         """The last decision receives +30 through +300 evidence without another score request."""

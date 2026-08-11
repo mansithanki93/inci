@@ -82,8 +82,12 @@ class JsonlStore:
         writer_factory: WriterFactory | None = None,
         fsync_directory: DirectoryFsync | None = None,
         truncate_and_fsync: TruncateAndFsync | None = None,
+        read_only: bool = False,
     ) -> None:
+        if type(read_only) is not bool:
+            raise StoreError("store_read_only_invalid")
         self.root = Path(root)
+        self._read_only = read_only
         self._writer_factory = writer_factory or _FileWriter
         self._fsync_directory = fsync_directory or _fsync_directory
         self._truncate_and_fsync = truncate_and_fsync or _truncate_and_fsync
@@ -91,6 +95,9 @@ class JsonlStore:
         self._records: dict[str, list[dict[str, Any]]] = {}
         self._writers: dict[str, _Writer] = {}
         self._poisoned = False
+        if self._read_only:
+            self._load_read_only()
+            return
         root_created = self._ensure_directory(self.root)
         if not root_created:
             self._fsync_directory(self.root.parent)
@@ -109,6 +116,20 @@ class JsonlStore:
                 self._load(path, category)
             if paths:
                 self._fsync_directory(directory)
+
+    def _load_read_only(self) -> None:
+        if not self.root.exists():
+            raise StoreError("store_root_missing")
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise StoreError("store_root_invalid")
+        for category in ("raw", "derived"):
+            directory = self.root / category
+            if directory.is_symlink() or not directory.is_dir():
+                raise StoreError("stream_directory_invalid")
+            for path in sorted(directory.glob("*.jsonl")):
+                if path.is_symlink() or not path.is_file():
+                    raise StoreError("stream_file_invalid")
+                self._load(path, category)
 
     def __enter__(self) -> JsonlStore:
         return self
@@ -182,6 +203,10 @@ class JsonlStore:
             final = position == len(rows) - 1
             if not line.endswith(b"\n"):
                 if final:
+                    if self._read_only:
+                        raise StreamCorruptionError(
+                            "uncommitted_tail_present",
+                        )
                     self._truncate_and_fsync(path, good_offset)
                     break
                 raise StreamCorruptionError("committed_row_missing_newline")
@@ -212,6 +237,8 @@ class JsonlStore:
 
     def append(self, stream: str, record: object) -> bool:
         """Append one record, returning false for an already-durable equal ID."""
+        if self._read_only:
+            raise StoreError("store_read_only")
         if self._poisoned:
             raise StorePoisonedError("store_poisoned_reopen_required")
         self._category(stream)
