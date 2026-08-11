@@ -158,10 +158,11 @@ class OperationalBootstrapEndToEndTests(unittest.TestCase):
                 "approve-match", "--workspace", str(workspace),
                 "--proposal-digest", proposal.proposal_digest,
                 "--reviewed-by", "e2e-operator",
-                "--reviewed-at", "2026-08-07T11:30:00Z",
                 "--prematch-artifact", str(prematch_path),
                 "--training-result", str(result_path),
-            ], stdout=approve_output), 0)
+            ], stdout=approve_output, services=OperatorServices(
+                clock=_StepClock(START - timedelta(minutes=30)),
+            )), 0)
             approved = load_approved_workspace(workspace)
             self.assertEqual(approved.prematch, prematch)
             self.assertEqual(approved.adaptive, result.artifacts.adaptive)  # type: ignore[attr-defined]

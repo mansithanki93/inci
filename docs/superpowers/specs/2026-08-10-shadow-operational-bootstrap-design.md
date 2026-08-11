@@ -36,16 +36,17 @@ Preparation may occur only before the scheduled start. `normalize_match` remains
 
 ### `approve-match`
 
-Inputs are the workspace, exact proposal digest, and reviewer identity. Approval must happen strictly before the scheduled start. Under one workspace process lock it revalidates the canonical proposal and atomically publishes:
+Inputs are the workspace, exact proposal digest, and reviewer identity. The command samples the current UTC time under the workspace lock; callers cannot supply or backdate it. Approval must happen at or after preparation and strictly before the scheduled start. It revalidates the canonical proposal and atomically publishes:
 
 - `binding.json`, using exact provider/model identities and reviewed digest;
-- `artifacts/bootstrap-prematch.json`, scoped to the two model player IDs, tour, and surface;
-- `artifacts/bootstrap-adaptive.json`;
-- `artifacts/bootstrap-trade.json`;
+- `artifacts/prematch.json`, scoped to the two model player IDs, tour, and surface;
+- `artifacts/adaptive.json`;
+- `artifacts/trade.json`;
+- `artifacts/training-result.json` only for a reviewed trained approval;
 - `run-manifest.json`, containing only paths, identities, digests, fixed cadence, paper-only mode, and claim status;
 - the empty append-only `state/` store.
 
-The artifact cutoff is the approval time and must be strictly before scheduled start. Re-running the identical approval is idempotent. Conflicting proposals, digests, reviewers, artifacts, or an existing different manifest fail closed without partial publication.
+Neutral bootstrap artifact cutoff is the approval time. Reviewed trained artifacts retain their own strictly pre-start cutoffs and are copied without mutation. Re-running the identical approval before start is idempotent. Conflicting proposals, digests, reviewers, artifacts, or an existing different manifest fail closed without partial publication.
 
 ## Workspace operation
 

@@ -26,6 +26,10 @@ completed matches. It is paper-only and bootstrap output is explicitly
 `NO_EDGE_CLAIM`. Setup, binding, quota, replay, training, and limitations are in
 [docs/adaptive-shadow-lab.md](docs/adaptive-shadow-lab.md).
 
+For `inci_shadow_lab`, Cursor or the shell injects only
+`LIVETENNISAPI_KEY` (`LIVETENNIS_API_KEY` fallback). Kalshi access is public
+GET-only, needs no key, and ignores ambient `KALSHI_*` variables.
+
 ## Setup and commands
 
 ```bash
@@ -48,7 +52,8 @@ never perform discovery, ranking, order creation, cancellation, or synthetic
 order polling. Missing credentials or malformed observed data fail the check;
 valid empty portfolio collections produce a coverage warning.
 
-Credentials stay outside Git:
+Credentials for the main `bot.py --check` path stay outside Git. Its Kalshi
+variables are ignored by `inci_shadow_lab`:
 
 ```bash
 export KALSHI_API_KEY_ID="your-key-id"

@@ -143,6 +143,14 @@ class _StepClock:
         return current
 
 
+def _approval_services(
+    value: datetime = START - timedelta(days=1) + timedelta(minutes=1),
+):
+    from inci_shadow_lab.operator import OperatorServices
+
+    return OperatorServices(clock=_StepClock(value))
+
+
 def _operator_files(root: Path) -> tuple[Path, Path, Path, Path]:
     from inci_shadow_lab.operator_io import write_operator_json
 
@@ -199,8 +207,7 @@ def _approved_workspace(root: Path) -> object:
         "approve-match", "--workspace", str(root),
         "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
         "--reviewed-by", "operator",
-        "--reviewed-at", "2026-08-06T12:01:00Z",
-    ], stdout=StringIO())
+    ], stdout=StringIO(), services=_approval_services())
     if code != 0:
         raise AssertionError("approve-match failed")
     return load_approved_workspace(root)
@@ -556,6 +563,7 @@ class RealOperatorCommandTests(unittest.TestCase):
     def test_approve_match_publishes_an_existing_proposal_without_provider_or_market_calls(self) -> None:
         """Approval must be a local two-person step, never a second provider collection."""
         from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices
 
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory) / "workspace"
@@ -566,13 +574,113 @@ class RealOperatorCommandTests(unittest.TestCase):
                 "approve-match", "--workspace", str(workspace),
                 "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
                 "--reviewed-by", "operator",
-                "--reviewed-at", "2026-08-06T12:01:00Z",
-            ], stdout=output)
+            ], stdout=output, services=OperatorServices(
+                clock=_StepClock(START - timedelta(days=1) + timedelta(minutes=1)),
+            ))
             self.assertEqual(code, 0)
             approved = load_approved_workspace(workspace)
             self.assertEqual(approved.manifest.proposal_digest, proposal.proposal_digest)  # type: ignore[attr-defined]
             self.assertEqual((live.urls, kalshi.urls), before_calls)
             self.assertIn(approved.manifest.manifest_digest, output.getvalue())
+
+    def test_approve_match_uses_one_actual_clock_and_has_no_backdatable_timestamp_flag(self) -> None:
+        """The operator may identify the reviewer but cannot author the approval time."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            proposal, _live, _kalshi = _prepared_workspace(workspace)
+            reviewed_at = START - timedelta(days=1) + timedelta(minutes=1)
+            argv = [
+                "approve-match", "--workspace", str(workspace),
+                "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
+                "--reviewed-by", "operator",
+            ]
+
+            self.assertEqual(main(
+                argv,
+                stdout=StringIO(),
+                services=OperatorServices(clock=_StepClock(reviewed_at)),
+            ), 0)
+            approved = load_approved_workspace(workspace)
+            self.assertEqual(approved.manifest.reviewed_at, reviewed_at)
+
+            with self.assertRaises(SystemExit):
+                main(argv + [
+                    "--reviewed-at", "2020-01-01T00:00:00Z",
+                ], stdout=StringIO())
+
+    def test_approve_match_dry_run_and_real_share_clock_conflict_and_retry_rules(self) -> None:
+        """Preview must predict the exact locked publication without creating another approval."""
+        from inci_shadow_lab.match_setup import load_approved_workspace
+        from inci_shadow_lab.operator import OperatorServices
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            late_workspace = root / "late"
+            late_proposal, _live, _kalshi = _prepared_workspace(late_workspace)
+            late_argv = [
+                "approve-match", "--workspace", str(late_workspace),
+                "--proposal-digest", late_proposal.proposal_digest,  # type: ignore[attr-defined]
+                "--reviewed-by", "operator",
+            ]
+            for attempted_at, expected_error in (
+                (
+                    late_proposal.prepared_at - timedelta(microseconds=1),  # type: ignore[attr-defined]
+                    "approval_before_preparation",
+                ),
+                (START, "approval_not_prestart"),
+            ):
+                for dry_run in (True, False):
+                    with self.subTest(
+                        attempted_at=attempted_at,
+                        dry_run=dry_run,
+                    ), self.assertRaisesRegex(ValueError, expected_error):
+                        main(
+                            late_argv + (["--dry-run"] if dry_run else []),
+                            stdout=StringIO(),
+                            services=OperatorServices(clock=_StepClock(attempted_at)),
+                        )
+                    self.assertEqual(
+                        {path.name for path in late_workspace.iterdir()},
+                        {"proposal.json"},
+                    )
+
+            workspace = root / "approved"
+            proposal, _live, _kalshi = _prepared_workspace(workspace)
+            argv = [
+                "approve-match", "--workspace", str(workspace),
+                "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
+                "--reviewed-by", "operator",
+            ]
+            first_time = START - timedelta(days=1) + timedelta(minutes=1)
+            self.assertEqual(main(
+                argv,
+                stdout=StringIO(),
+                services=OperatorServices(clock=_StepClock(first_time)),
+            ), 0)
+            first = load_approved_workspace(workspace).manifest
+
+            for dry_run in (True, False):
+                self.assertEqual(main(
+                    argv + (["--dry-run"] if dry_run else []),
+                    stdout=StringIO(),
+                    services=OperatorServices(clock=_StepClock(first_time + timedelta(minutes=1))),
+                ), 0)
+                self.assertEqual(load_approved_workspace(workspace).manifest, first)
+
+            conflicting = list(argv)
+            conflicting[conflicting.index("operator")] = "other-reviewer"
+            for dry_run in (True, False):
+                with self.subTest(conflict_dry_run=dry_run), self.assertRaisesRegex(
+                    ValueError, "approved_workspace_conflict",
+                ):
+                    main(
+                        conflicting + (["--dry-run"] if dry_run else []),
+                        stdout=StringIO(),
+                        services=OperatorServices(clock=_StepClock(first_time + timedelta(minutes=2))),
+                    )
 
     def test_approve_match_promotes_one_strict_trained_pair_into_the_workspace(self) -> None:
         """Ignoring either reviewed source would leave runtime pinned to the neutral bootstrap."""
@@ -591,10 +699,9 @@ class RealOperatorCommandTests(unittest.TestCase):
                 "approve-match", "--workspace", str(workspace),
                 "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
                 "--reviewed-by", "operator",
-                "--reviewed-at", "2026-08-06T12:01:00Z",
                 "--prematch-artifact", str(prematch_path),
                 "--training-result", str(result_path),
-            ], stdout=StringIO()), 0)
+            ], stdout=StringIO(), services=_approval_services()), 0)
 
             approved = load_approved_workspace(workspace)
             self.assertEqual(approved.prematch, prematch)
@@ -627,7 +734,6 @@ class RealOperatorCommandTests(unittest.TestCase):
                 "approve-match", "--workspace", str(workspace),
                 "--proposal-digest", proposal.proposal_digest,  # type: ignore[attr-defined]
                 "--reviewed-by", "operator",
-                "--reviewed-at", "2026-08-06T12:01:00Z",
             ]
             proposal_bytes = (workspace / "proposal.json").read_bytes()
 
@@ -638,7 +744,11 @@ class RealOperatorCommandTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(
                     ValueError, "approval_artifact_pair_required",
                 ):
-                    main(common + [lone_flag, str(lone_path)], stdout=StringIO())
+                    main(
+                        common + [lone_flag, str(lone_path)],
+                        stdout=StringIO(),
+                        services=_approval_services(),
+                    )
                 self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
                 self.assertEqual((workspace / "proposal.json").read_bytes(), proposal_bytes)
 
@@ -647,24 +757,22 @@ class RealOperatorCommandTests(unittest.TestCase):
                 "--prematch-artifact", str(prematch_path),
                 "--training-result", str(result_path),
                 "--dry-run",
-            ], stdout=dry_output), 0)
-            self.assertIn("approval inputs and trained artifacts valid", dry_output.getvalue())
+            ], stdout=dry_output, services=_approval_services()), 0)
+            self.assertIn("proposal approval inputs valid", dry_output.getvalue())
             self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
 
             for reviewed_at in (
-                "2026-08-07T12:00:00Z",
-                "2026-08-07T12:00:01Z",
+                START,
+                START + timedelta(seconds=1),
             ):
                 with self.subTest(reviewed_at=reviewed_at), self.assertRaisesRegex(
                     ValueError, "approval_not_prestart",
                 ):
-                    late = list(common)
-                    late[late.index("--reviewed-at") + 1] = reviewed_at
-                    main(late + [
+                    main(common + [
                         "--prematch-artifact", str(prematch_path),
                         "--training-result", str(result_path),
                         "--dry-run",
-                    ], stdout=StringIO())
+                    ], stdout=StringIO(), services=_approval_services(reviewed_at))
                 self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
 
             write_operator_json(
@@ -680,7 +788,7 @@ class RealOperatorCommandTests(unittest.TestCase):
                     "--prematch-artifact", str(prematch_path),
                     "--training-result", str(result_path),
                     "--dry-run",
-                ], stdout=StringIO())
+                ], stdout=StringIO(), services=_approval_services())
             self.assertEqual({path.name for path in workspace.iterdir()}, {"proposal.json"})
 
             descriptor = os.open(
@@ -694,9 +802,9 @@ class RealOperatorCommandTests(unittest.TestCase):
                         workspace=workspace,
                         proposal_digest=proposal.proposal_digest,  # type: ignore[attr-defined]
                         reviewed_by="operator",
-                        reviewed_at=START - timedelta(days=1),
                         prematch_path=root / "missing-prematch.json",
                         training_result_path=root / "missing-result.json",
+                        services=_approval_services(),
                     )
             finally:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)

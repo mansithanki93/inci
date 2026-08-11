@@ -5,10 +5,10 @@ main-draw singles best-of-three match. It observes Live Tennis scores and public
 Kalshi books, then simulates `BUY_A`, `BUY_B`, and `WAIT`. It cannot create,
 cancel, or reconcile a real order.
 
-Every bootstrap proposal, manifest, model artifact, and command status is
-marked `NO_EDGE_CLAIM`; artifacts also carry `edge_claim=false`. Bootstrap
-readiness proves only that the evidence pipeline works. It is not an expert
-opinion, a trade recommendation, or evidence of profitability.
+Every proposal, approved manifest, model artifact, and workspace-flow command
+status is marked `NO_EDGE_CLAIM`; artifacts also carry `edge_claim=false`.
+Bootstrap readiness proves only that the evidence pipeline works. It is not an
+expert opinion, a trade recommendation, or evidence of profitability.
 
 ## Safety and credentials
 
@@ -98,23 +98,25 @@ new empty workspace and prepare again.
 
 ### 2. Approve
 
-Copy the printed proposal digest exactly. Supply a reviewer identity and an
-actual UTC review timestamp strictly before the scheduled start:
+Copy the printed proposal digest exactly and supply the reviewer identity.
+Approval samples the current UTC time while holding the workspace lock; the
+timestamp cannot be supplied or backdated. It must be at or after proposal
+preparation and strictly before the scheduled start:
 
 ```bash
 PROPOSAL_DIGEST=64-character-digest-from-prepare
 REVIEWED_BY=operator-identity
-REVIEWED_AT=2026-08-10T18:30:00Z
 
 $PY -m inci_shadow_lab approve-match \
   --workspace "$WORKSPACE" \
   --proposal-digest "$PROPOSAL_DIGEST" \
-  --reviewed-by "$REVIEWED_BY" \
-  --reviewed-at "$REVIEWED_AT"
+  --reviewed-by "$REVIEWED_BY"
 ```
 
 Approval is local and atomic: it makes no provider or Kalshi request. An
-identical retry is idempotent; a conflicting retry fails closed.
+identical pre-start retry is idempotent; a conflicting retry fails closed. The
+sampled time is recorded in the binding and manifest and is the neutral
+bootstrap artifact cutoff.
 
 Omitting model paths creates the neutral bootstrap. To promote a frozen trained
 bundle for this future match, run the same approval with both reviewed paths:
@@ -124,14 +126,15 @@ $PY -m inci_shadow_lab approve-match \
   --workspace "$WORKSPACE" \
   --proposal-digest "$PROPOSAL_DIGEST" \
   --reviewed-by "$REVIEWED_BY" \
-  --reviewed-at "$REVIEWED_AT" \
   --prematch-artifact /absolute/path/to/prematch.json \
   --training-result /absolute/path/to/training-result.json
 ```
 
 The two flags are inseparable. Approval strictly reloads both files, checks
 their cutoffs and exact match scope, and copies their immutable artifacts into
-the workspace. `--dry-run` performs the same local validation without writing.
+the workspace. Trained artifacts keep their own validated pre-start cutoffs;
+approval freezes them without rewriting those cutoffs. `--dry-run` performs
+the same locked local validation with the current clock and without writing.
 
 ### 3. Check readiness
 
@@ -143,12 +146,13 @@ $PY -m inci_shadow_lab doctor --workspace "$WORKSPACE"
 
 Proceed only when it reports `live_tennis_api_key=configured`,
 `kalshi_public=credential-blind`, `kalshi_key_required=false`,
-`paper_only=enabled`, `workspace=approved`, valid workspace digests/replay, and
-enough current-UTC-day `collection_remaining` at the printed canonical quota
-location. Missing and placeholder Live Tennis values are reported by status;
-the value is never printed. A useful preflight also validates the exact runtime
-inputs and prints the effective quota-aware poll count without spending quota
-or writing state:
+`paper_only=enabled`, `workspace=approved`, `workspace_digests=valid`,
+`workspace_replay=valid`, and `quota_status=valid`. It also prints the canonical
+`quota_root`, `quota_utc_day`, `quota_used`, and `collection_remaining`.
+Missing and placeholder Live Tennis values are reported by status; the value
+is never printed. A useful preflight also validates the exact runtime inputs
+and prints `poll_count=auto`, `quota_used`, `collection_remaining`, and
+`effective_poll_count` without spending quota or writing state:
 
 ```bash
 $PY -m inci_shadow_lab collect \
@@ -282,7 +286,8 @@ match-workspace/
         ├── artifacts/
         │   ├── prematch.json
         │   ├── adaptive.json
-        │   └── trade.json
+        │   ├── trade.json
+        │   └── training-result.json  # trained approval only
         └── state/
             ├── identity.json
             ├── raw/
@@ -292,8 +297,12 @@ match-workspace/
 Each derived record links to immutable raw evidence. `ReplayVerifier`
 recomputes transitions, predictions, fills, fees, horizon labels, and
 settlement labels and fails closed on a mismatch. The active generation is
-selected atomically by `current-approval.json`. A non-blocking lock on the
-workspace directory prevents concurrent mutating or validation commands.
+selected atomically by `current-approval.json`. A neutral bootstrap generation
+contains only prematch/adaptive/trade artifacts. A trained generation also
+persists the exact reviewed training-result wrapper; `run-manifest.json` and
+`state/identity.json` bind its digest. A non-blocking lock on the workspace
+directory prevents concurrent workspace mutations, doctor reads, and
+approval/runtime dry-runs.
 
 Live Tennis quota is global across workspaces and cooperative processes. Its
 default location is:
@@ -308,9 +317,11 @@ reserving calls 91–100 for terminal/recovery work. With
 ledger and use the remaining allowance after the collection metadata call:
 normally 88 score polls when same-day preparation used one call, or 89 when it
 did not. That upper bound is about 44.5 minutes. Any other same-day provider
-call reduces the automatic count. `doctor` and dry-run inspect this ledger under
-a shared lock and never create or repair it. Restarting a process does not reset
-quota. The quota directory must remain outside every match workspace.
+call reduces the automatic count. `collection_remaining` includes that
+metadata call, so auto `effective_poll_count` is one less; an explicit count
+above it fails before any provider GET. `doctor` and dry-run inspect this ledger
+under a shared lock and never create or repair it. Restarting a process does
+not reset quota. The quota directory must remain outside every match workspace.
 
 ## Research limitations
 

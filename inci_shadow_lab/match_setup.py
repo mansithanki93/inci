@@ -1336,6 +1336,16 @@ def _approval_plan(
         raise ValueError("approval_before_preparation")
     if reviewed_time >= proposal.scheduled_at:
         raise ValueError("approval_not_prestart")
+    existing = (
+        load_approved_workspace(root, read_only=True)
+        if pointer_path.exists()
+        else None
+    )
+    artifact_time = (
+        reviewed_time
+        if existing is None
+        else existing.manifest.reviewed_at
+    )
     (
         binding,
         prematch,
@@ -1344,11 +1354,10 @@ def _approval_plan(
         selected_training_result,
         manifest,
     ) = _approval_artifacts(
-        proposal, reviewed_by, reviewed_time, prematch_artifact,
+        proposal, reviewed_by, artifact_time, prematch_artifact,
         training_result,
     )
-    if pointer_path.exists():
-        existing = load_approved_workspace(root, read_only=True)
+    if existing is not None:
         if existing.manifest != manifest:
             raise ValueError("approved_workspace_conflict")
         return _ApprovalPlan(

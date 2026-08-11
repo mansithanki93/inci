@@ -89,7 +89,6 @@ def _parser() -> argparse.ArgumentParser:
             child.add_argument("--workspace", required=True)
             child.add_argument("--proposal-digest", dest="proposal_digest", required=True)
             child.add_argument("--reviewed-by", dest="reviewed_by", required=True)
-            child.add_argument("--reviewed-at", dest="reviewed_at", required=True)
             child.add_argument("--prematch-artifact", dest="prematch_artifact")
             child.add_argument("--training-result", dest="training_result")
         elif command == "doctor":
@@ -201,18 +200,26 @@ def _prepare_match_command(args: argparse.Namespace, services: object | None) ->
     return f"proposal_digest={proposal.proposal_digest}"
 
 
-def _approve_match_command(args: argparse.Namespace) -> str:
-    from .operator import approve_match
-    from .operator_io import parse_utc
+def _approve_match_command(
+    args: argparse.Namespace,
+    services: object | None,
+    *,
+    publish: bool,
+) -> str:
+    from .operator import OperatorServices, approve_match
 
     prematch_path, training_result_path = _approval_model_paths(args)
+    dependencies = OperatorServices() if services is None else services
+    if type(dependencies) is not OperatorServices:
+        raise ValueError("operator_services_invalid")
     manifest = approve_match(
         workspace=Path(_required(args, "workspace")),
         proposal_digest=_required(args, "proposal_digest"),
         reviewed_by=_required(args, "reviewed_by"),
-        reviewed_at=parse_utc(_required(args, "reviewed_at"), "reviewed_at"),
         prematch_path=prematch_path,
         training_result_path=training_result_path,
+        services=dependencies,
+        publish=publish,
     )
     return f"manifest_digest={manifest.manifest_digest}"
 
@@ -328,36 +335,12 @@ def _dry_run_command(
         live_tennis_api_key_from_environment()
         return "prepare identifiers and provider key valid; no network opened"
     if args.command == "approve-match":
-        from .match_setup import _approval_artifacts
-        from .operator_io import (
-            load_match_proposal,
-            load_prematch_artifact,
-            load_training_result,
-            parse_utc,
+        detail = _approve_match_command(
+            args,
+            services,
+            publish=False,
         )
-
-        proposal = load_match_proposal(Path(_required(args, "workspace")) / "proposal.json")
-        if proposal.proposal_digest != _required(args, "proposal_digest"):
-            raise ValueError("proposal_digest_mismatch")
-        reviewed_at = parse_utc(_required(args, "reviewed_at"), "reviewed_at")
-        reviewed_by = _required(args, "reviewed_by")
-        if reviewed_at >= proposal.scheduled_at:
-            raise ValueError("approval_not_prestart")
-        prematch_path, training_result_path = _approval_model_paths(args)
-        prematch = (
-            None if prematch_path is None
-            else load_prematch_artifact(prematch_path)
-        )
-        training_result = (
-            None if training_result_path is None
-            else load_training_result(training_result_path)
-        )
-        _approval_artifacts(
-            proposal, reviewed_by, reviewed_at, prematch, training_result,
-        )
-        if prematch is None:
-            return "proposal and neutral approval inputs valid; no workspace write"
-        return "proposal approval inputs and trained artifacts valid; no workspace write"
+        return f"proposal approval inputs valid; {detail}; no workspace write"
     if args.command == "doctor":
         return _doctor_command(args, services)
     if args.command == "validate-binding":
@@ -537,7 +520,8 @@ def main(
         return 0
     if args.command == "approve-match":
         print(
-            f"approve-match: {SAFETY_STATUS}; {_approve_match_command(args)}",
+            f"approve-match: {SAFETY_STATUS}; "
+            f"{_approve_match_command(args, services, publish=True)}",
             file=output,
         )
         return 0

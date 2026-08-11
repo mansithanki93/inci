@@ -548,7 +548,10 @@ class ProposalApprovalTests(unittest.TestCase):
             )
             self.assertEqual(
                 preview_proposal_approval(
-                    workspace, value.proposal_digest, "reviewer-17", reviewed_at,
+                    workspace,
+                    value.proposal_digest,
+                    "reviewer-17",
+                    reviewed_at + timedelta(minutes=2),
                 ),
                 preview,
             )
@@ -718,7 +721,7 @@ class ProposalApprovalTests(unittest.TestCase):
                     workspace,
                     value.proposal_digest,
                     "reviewer-17",
-                    reviewed_at,
+                    reviewed_at + timedelta(minutes=1),
                     prematch_artifact=prematch,
                     training_result=result,
                 ),
@@ -769,7 +772,12 @@ class ProposalApprovalTests(unittest.TestCase):
 
             first = approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at)
             self.assertEqual(
-                approve_proposal(workspace, value.proposal_digest, "reviewer-17", reviewed_at),
+                approve_proposal(
+                    workspace,
+                    value.proposal_digest,
+                    "reviewer-17",
+                    reviewed_at + timedelta(minutes=1),
+                ),
                 first,
             )
             with self.assertRaises(ValueError):

@@ -367,13 +367,16 @@ def approve_match(
     workspace: Path | str,
     proposal_digest: str,
     reviewed_by: str,
-    reviewed_at: datetime,
     prematch_path: Path | str | None = None,
     training_result_path: Path | str | None = None,
+    services: OperatorServices,
+    publish: bool = True,
 ):
     """Publish an already reviewed local proposal without opening a transport."""
-    from .match_setup import approve_proposal
+    from .match_setup import approve_proposal, preview_proposal_approval
 
+    if type(services) is not OperatorServices or type(publish) is not bool:
+        raise ValueError("operator_services_invalid")
     with _workspace_lock(workspace):
         if (prematch_path is None) != (training_result_path is None):
             raise ValueError("approval_artifact_pair_required")
@@ -385,6 +388,17 @@ def approve_match(
             None if training_result_path is None
             else load_training_result(training_result_path)
         )
+        reviewed_at = services.clock()
+        manifest = preview_proposal_approval(
+            workspace,
+            proposal_digest,
+            reviewed_by,
+            reviewed_at,
+            prematch_artifact=prematch,
+            training_result=training_result,
+        )
+        if not publish:
+            return manifest
         return approve_proposal(
             workspace,
             proposal_digest,
